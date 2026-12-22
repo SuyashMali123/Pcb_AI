@@ -1,0 +1,18 @@
+# Downloaded sources, datasheets and built datasets: rebuilt by scripts, never committed
+# (much of the source data is GPL-3.0 or has per-vendor terms).
+data/raw/
+data/processed/
+*.pdf
+
+# Trained models and checkpoints: published via Git LFS / Hugging Face Hub instead
+models/
+*.gguf
+*.safetensors
+*.bin
+checkpoints/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
