@@ -15,7 +15,8 @@ generator, CadQuery and `kicad-cli` turn into geometry and check.
 | Phase | What | State |
 |---|---|---|
 | 1a | Dataset: datasheet URL -> package dimensions (from kicad-footprint-generator) | **working** |
-| 1b | Datasheet PDF download + page selection | download working; page selection next |
+| 1b | Datasheet PDF download + page selection | download working (79% of URLs); page selection next |
+| RAG | Local knowledge index (`knowledge/` -> SQLite FTS5/BM25, cites file + page) | **working** |
 | 1c | Fine-tune model A: datasheet pages -> package parameter JSON | planned |
 | 1d | Generators: parameters -> `.kicad_sym` / `.kicad_mod` / `.step` | planned |
 | 2 | Model B: text spec -> netlist (SKiDL), checked with `kicad-cli sch erc` | planned |
@@ -37,6 +38,9 @@ Training runs in the cloud (Kaggle / Colab free GPUs). Everything else runs on a
 
 ```
 data_pipeline/   scripts that fetch sources and build datasets
+rag/             local knowledge index: ingest + search (python -m rag)
+knowledge/       YOUR reference documents (git-ignored; see knowledge/README.md)
+designs/         per-board inputs: spec.yaml, datasheets, mechanical (example/ tracked)
 generators/      parameters -> symbol / footprint / STEP (phase 1d)
 training/        Kaggle/Colab fine-tuning notebooks (phase 1c)
 inference/       local model serving + ERC/DRC check loop
@@ -55,6 +59,23 @@ python -m data_pipeline.collect_footprint_params       # -> data/processed/footp
 python -m data_pipeline.download_datasheets --limit 20 # try a few, then run without --limit
 python -m unittest -v
 ```
+
+## Giving the assistant external data
+
+| What | Where | How it is used |
+|---|---|---|
+| Reference material: app notes, your design rules, fab capabilities, checklists | `knowledge/` | Indexed once with `python -m rag ingest`; searched on every design, results cite file + page |
+| One board's inputs: request, chosen parts' datasheets, enclosure STEP/DXF | `designs/<name>/` | Read for that design only (see `designs/example/spec.yaml`) |
+| Training data | `data/` via `data_pipeline/` | Used only to fine-tune models |
+
+```bash
+python -m rag ingest                                        # re-run after adding documents
+python -m rag search "buck converter switch node layout" -k 5
+```
+
+The index is SQLite full-text search with BM25 ranking: no model download, runs on
+any laptop, about 4 minutes to index 600 datasheets. Both `knowledge/` and `designs/`
+are git-ignored so company rules and vendor PDFs stay private.
 
 `collect_footprint_params` produces one JSON record per package (about 1,100 today):
 the package name and family, pin counts, datasheet URL(s), every dimension normalised to
@@ -78,4 +99,5 @@ Nothing under `data/` is committed. The scripts rebuild it.
 - Trained model weights will be published separately (Git LFS or Hugging Face Hub)
   once the licensing of the training data has been reviewed.
 
-The licence for this repository's own code has not been chosen yet.
+The code in this repository is MIT-licensed (see `LICENSE`). That licence does not
+extend to the downloaded data above.

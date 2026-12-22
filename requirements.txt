@@ -1,3 +1,4 @@
-# Data pipeline (runs on any laptop, no GPU needed)
+# Data pipeline and RAG (any laptop, no GPU needed)
 PyYAML>=6.0
 requests>=2.31
+pypdf>=4.0

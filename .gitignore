@@ -16,3 +16,12 @@ checkpoints/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Your own documents and designs: private by default (company rules, vendor PDFs).
+# Only the folder READMEs and the example design are tracked.
+knowledge/*
+!knowledge/README.md
+designs/*
+!designs/README.md
+!designs/example/
+rag_index/

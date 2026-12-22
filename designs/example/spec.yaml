@@ -1,0 +1,35 @@
+# Example design request. The assistant reads this plus datasheets/ and mechanical/.
+name: usb_sensor_node
+description: >
+  USB-C powered sensor board with an STM32 MCU, 3.3 V buck regulator,
+  I2C temperature/humidity sensor and SWD debug header.
+
+board:
+  layers: 4                  # 2, 4, 6 ...
+  size_mm: [50, 40]
+  thickness_mm: 1.6
+  stackup: SIG-GND-PWR-SIG
+  mounting_holes: { count: 4, diameter_mm: 3.2, inset_mm: 3.5 }
+
+fab: jlcpcb_4layer           # matches knowledge/fab/jlcpcb_4layer.md
+
+power:
+  input: "USB-C 5 V, sink only"
+  rails:
+    - { name: "+3V3", voltage: 3.3, current_a: 1.0 }
+
+parts:                       # specific parts; passives come from the KiCad library
+  - { ref: U1, mpn: STM32G0B1CBT6, role: MCU }
+  - { ref: U2, mpn: TPS62130, role: "3.3 V buck" }
+  - { ref: J1, mpn: USB4105-GF-A, role: "USB-C receptacle" }
+  - { ref: U3, mpn: SHT40-AD1B, role: "temperature/humidity sensor" }
+
+interfaces:
+  - { type: USB2, diff_pair_ohm: 90 }
+  - { type: I2C, pullups_kohm: 4.7 }
+  - { type: SWD, connector: "Tag-Connect TC2030" }
+
+constraints:
+  passive_size: "0402"
+  keep_out_mm: 1.0           # copper keep-out from board edge
+  connectors_on_edge: [J1]
