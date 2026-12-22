@@ -18,6 +18,7 @@ redistribute it only under that licence.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import re
 import subprocess
@@ -27,6 +28,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+from pcbai.sources import parse_sources
 
 SOURCE_REPO = "https://gitlab.com/kicad/libraries/kicad-footprint-generator"
 SOURCE_LICENSE = "GPL-3.0-or-later"
@@ -65,9 +68,6 @@ DIMENSION_KEYS = (
     "ball_diameter",
     "pad_diameter",
 )
-
-URL_RE = re.compile(r"https?://[^\s'\"<>]+")
-
 
 class DimensionError(ValueError):
     """A dimension value that the generator's grammar does not accept."""
@@ -153,34 +153,42 @@ def parse_dimension(value: Any) -> dict[str, float]:
     raise DimensionError(f"unsupported type {type(value).__name__}")
 
 
+def deep_fill(defaults: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
+    """Fill keys missing from target with deep copies from defaults, recursing into
+    nested dicts; target wins on conflicts. Same semantics as the generator's
+    dict_merge, so a child overriding only {nominal: x} keeps the parent's tolerance."""
+    for key, value in defaults.items():
+        if key not in target:
+            target[key] = copy.deepcopy(value)
+        elif isinstance(value, dict) and isinstance(target[key], dict):
+            deep_fill(value, target[key])
+    return target
+
+
 def resolve(name: str, doc: dict[str, Any], defaults: dict[str, Any],
             _seen: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Merge file defaults, then the inherit chain (parent first), then the entry."""
-    if name in _seen:
-        raise ValueError(f"inherit cycle: {' -> '.join(_seen + (name,))}")
-    entry = doc[name]
-    parent = entry.get("inherit")
-    if parent is not None:
-        if parent not in doc:
-            raise ValueError(f"{name}: inherits unknown entry {parent!r}")
-        merged = resolve(parent, doc, defaults, _seen + (name,))
-    else:
-        merged = dict(defaults)
-    merged.update({k: v for k, v in entry.items() if k != "inherit"})
-    return merged
+    """Resolve the inherit chain (deep merge, child wins), then fill file defaults."""
+    def chain(key: str, seen: tuple[str, ...]) -> dict[str, Any]:
+        if key in seen:
+            raise ValueError(f"inherit cycle: {' -> '.join(seen + (key,))}")
+        entry = doc[key]
+        merged = copy.deepcopy({k: v for k, v in entry.items() if k != "inherit"})
+        parent = entry.get("inherit")
+        if parent is not None:
+            if parent not in doc:
+                raise ValueError(f"{key}: inherits unknown entry {parent!r}")
+            deep_fill(chain(parent, seen + (key,)), merged)
+        return merged
+
+    return deep_fill(defaults, chain(name, _seen))
 
 
 def extract_urls(size_source: Any) -> list[str]:
-    """Pull datasheet URLs out of a size_source string, list or block."""
-    if size_source is None:
-        return []
-    items = size_source if isinstance(size_source, list) else [size_source]
+    """Unique datasheet URLs (without #page fragments) from a size_source value."""
     urls: list[str] = []
-    for item in items:
-        for url in URL_RE.findall(str(item)):
-            url = url.rstrip(".,;)")
-            if url not in urls:
-                urls.append(url)
+    for ref in parse_sources(size_source)[0]:
+        if ref["url"] not in urls:
+            urls.append(ref["url"])
     return urls
 
 
@@ -236,7 +244,8 @@ def collect(source: Path, include_unsourced: bool = False) -> tuple[list[dict], 
                     print(f"warn: {rel}: {exc}", file=sys.stderr)
                     continue
 
-                urls = extract_urls(params.get("size_source"))
+                refs, source_text = parse_sources(params.get("size_source"))
+                urls = list(dict.fromkeys(ref["url"] for ref in refs))
                 if not urls and not include_unsourced:
                     stats["skipped_no_url"] += 1
                     continue
@@ -268,7 +277,8 @@ def collect(source: Path, include_unsourced: bool = False) -> tuple[list[dict], 
                     "num_pins_x": params.get("num_pins_x"),
                     "num_pins_y": params.get("num_pins_y"),
                     "datasheet_urls": urls,
-                    "size_source": to_jsonable(params.get("size_source")),
+                    "datasheet_refs": refs,
+                    "size_source": source_text,
                     "dimensions_mm": dims,
                     "dimension_errors": dim_errors,
                     "params": to_jsonable(params),

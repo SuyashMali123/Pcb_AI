@@ -64,6 +64,16 @@ class ResolveTest(unittest.TestCase):
         self.assertEqual(merged, {"library": "Package_DFN_QFN", "pitch": 0.5,
                                   "body_size_x": 4.0, "num_pins_x": 8})
 
+    def test_nested_override_keeps_parent_tolerance(self):
+        doc = {
+            "A": {"body_size_x": {"nominal": 1.3, "tolerance": 0.05}},
+            "B": {"inherit": "A", "body_size_x": {"nominal": 1.4}},
+        }
+        merged = resolve("B", doc, {"ipc": {"class": "B", "density": "nominal"}})
+        self.assertEqual(merged["body_size_x"], {"nominal": 1.4, "tolerance": 0.05})
+        self.assertEqual(merged["ipc"], {"class": "B", "density": "nominal"})
+        self.assertEqual(doc["A"]["body_size_x"], {"nominal": 1.3, "tolerance": 0.05})
+
     def test_cycle_detected(self):
         doc = {"A": {"inherit": "B"}, "B": {"inherit": "A"}}
         with self.assertRaises(ValueError):

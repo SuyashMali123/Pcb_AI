@@ -25,3 +25,6 @@ designs/*
 !designs/README.md
 !designs/example/
 rag_index/
+
+# Generated outputs
+build/

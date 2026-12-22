@@ -1,4 +1,6 @@
-# Data pipeline and RAG (any laptop, no GPU needed)
+# Data pipeline, RAG and footprint tools (any laptop, no GPU needed)
 PyYAML>=6.0
 requests>=2.31
 pypdf>=4.0
+# Footprint generation also needs KiCad's generator, fetched by data_pipeline/fetch_sources.sh:
+#   pip install -e data/raw/kfg-kicad9
