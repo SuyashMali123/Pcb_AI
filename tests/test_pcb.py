@@ -95,6 +95,22 @@ class TestBoardEndToEnd(unittest.TestCase):
             self.assertEqual(rep.drc[key]["errors"], 0, (key, rep.drc))
         self.assertGreater(rep.routing["tracks"], 50)
 
+    def test_two_layer_request_is_clean(self):
+        from pcbai.design import build_circuit
+        from pcbai.pcb import build_pcb
+        from pcbai.request import parse_request
+        from pcbai.schematic import write_schematic
+        req = parse_request("2 layer 40x30 mm logger board, USB-C power, STM32G031K8T6, 24LC256 EEPROM on I2C, "
+                            "SWD debug header, 2 M2.5 mounting holes", name="logger")
+        self.assertEqual(req.unknown, [])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            d = build_circuit(req.spec)
+            sch = write_schematic(d.circ, out / "logger.kicad_sch")
+            rep = build_pcb(d, out, "logger", sch, outputs=False)
+        for key in ("violations", "unconnected", "parity"):
+            self.assertEqual(rep.drc[key]["errors"], 0, (key, rep.drc))
+
 
 if __name__ == "__main__":
     unittest.main()

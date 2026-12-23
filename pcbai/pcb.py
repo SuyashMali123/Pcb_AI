@@ -200,7 +200,10 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
     rails = [n for n in d.rails if n != "VBUS"]
     power_nets = sorted({kn[n] for n in circ.nets if n in {"GND", "VBUS", *rails} or n.startswith("SW_")})
     amps = max([float(r.get("current_a") or 0) for r in spec.get("power", {}).get("rails", []) or []] + [1.0])
-    classes = {"Power": {"track": power_track_width(amps), "clearance": fab["clearance"], "nets": power_nets}}
+    # routed at most 0.4 mm wide so it reaches fine-pitch pads (USB-C VBUS), widened after routing
+    target = power_track_width(amps)
+    classes = {"Power": {"track": min(target, 0.4), "track_target": target, "clearance": fab["clearance"],
+                         "nets": power_nets}}
     if "USB_D+" in circ.nets:
         classes["USB"] = {"track": 0.2, "diff_gap": 0.15, "clearance": fab["clearance"],
                           "nets": [kn["USB_D+"], kn["USB_D-"]]}

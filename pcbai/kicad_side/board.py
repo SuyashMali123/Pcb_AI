@@ -400,6 +400,18 @@ def _seg_point_dist(ax, ay, bx, by, px, py) -> float:
     return math.hypot(ax + t * dx - px, ay + t * dy - py)
 
 
+def _seg_seg_dist(ax, ay, bx, by, cx, cy, dx, dy) -> float:
+    """Distance between segments AB and CD (0 if they cross)."""
+    def orient(px, py, qx, qy, rx, ry):
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+    o1, o2 = orient(ax, ay, bx, by, cx, cy), orient(ax, ay, bx, by, dx, dy)
+    o3, o4 = orient(cx, cy, dx, dy, ax, ay), orient(cx, cy, dx, dy, bx, by)
+    if (o1 > 0) != (o2 > 0) and (o3 > 0) != (o4 > 0) and o1 * o2 < 0 and o3 * o4 < 0:
+        return 0.0
+    return min(_seg_point_dist(ax, ay, bx, by, cx, cy), _seg_point_dist(ax, ay, bx, by, dx, dy),
+               _seg_point_dist(cx, cy, dx, dy, ax, ay), _seg_point_dist(cx, cy, dx, dy, bx, by))
+
+
 def _box_point_dist(b, px, py) -> float:
     dx = max(b[0] - px, 0.0, px - b[2])
     dy = max(b[1] - py, 0.0, py - b[3])
@@ -477,9 +489,7 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
                 if o.GetNetname() != net and _box_seg_dist(ob, ax, ay, bx, by) < tw / 2 + clr:
                     return False
             for a_, b_, c_, d_, hw, n_ in segs_n:
-                if n_ != net and min(_seg_point_dist(ax, ay, bx, by, a_, b_), _seg_point_dist(ax, ay, bx, by, c_, d_),
-                                     _seg_point_dist(a_, b_, c_, d_, ax, ay),
-                                     _seg_point_dist(a_, b_, c_, d_, bx, by)) < hw + tw / 2 + clr:
+                if n_ != net and _seg_seg_dist(ax, ay, bx, by, a_, b_, c_, d_) < hw + tw / 2 + clr:
                     return False
         return True
 
@@ -624,6 +634,9 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
                         continue
                     if any(_seg_point_dist(a, b, c, d, vx, vy) < r + hw + clr for a, b, c, d, hw in segs):
                         continue
+                    if any(n_ != net and _seg_seg_dist(px, py, vx, vy, a_, b_, c_, d_) < hw + tw / 2 + clr
+                           for a_, b_, c_, d_, hw, n_ in segs_n):
+                        continue
                     if any(_seg_point_dist(px, py, vx, vy, ax, ay) < ar + tw / 2 + clr for ax, ay, ar, n_ in vias if n_ != net):
                         continue
                     if any(_box_point_dist(cb, vx, vy) < r for ref, cb in courtyards.items() if ref != fp.GetReference()):
@@ -661,9 +674,8 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
                         and not seg_in_rule_area(px, py, ox, oy, tw / 2) \
                         and all(_seg_point_dist(px, py, ox, oy, ax, ay) >= ar + tw / 2 + clr
                                 for ax, ay, ar, n_ in vias if n_ != net) \
-                        and all(min(_seg_point_dist(px, py, ox, oy, a_, b_), _seg_point_dist(px, py, ox, oy, c_, d_),
-                                    _seg_point_dist(a_, b_, c_, d_, px, py), _seg_point_dist(a_, b_, c_, d_, ox, oy))
-                                >= hw + tw / 2 + clr for a_, b_, c_, d_, hw, n_ in segs_n if n_ != net):
+                        and all(_seg_seg_dist(px, py, ox, oy, a_, b_, c_, d_) >= hw + tw / 2 + clr
+                                for a_, b_, c_, d_, hw, n_ in segs_n if n_ != net):
                     t = pcbnew.PCB_TRACK(board)
                     t.SetStart(pcbnew.VECTOR2I(MM(px), MM(py)))
                     t.SetEnd(pcbnew.VECTOR2I(MM(ox), MM(oy)))
@@ -805,6 +817,71 @@ def trim_track_ends(board) -> int:
                         fixed += 1
                     break
     return fixed
+
+
+def widen_power_tracks(board, plan: dict) -> int:
+    """Power nets are routed narrow enough to reach fine-pitch pads; afterwards every segment is
+    widened to the class's current-carrying width wherever the clearance allows (so the track
+    necks down only where it must)."""
+    cls = plan["rules"]["classes"].get("Power", {})
+    target = float(cls.get("track_target", cls.get("track", 0)))
+    names = set(cls.get("nets", []))
+    if not names or target <= float(cls.get("track", 0)) + 1e-6:
+        return 0
+    clr = float(cls.get("clearance", plan["rules"]["clearance"])) + 0.02
+    x0, y0 = 100.0, 100.0
+    w, h = float(plan["board"]["width"]), float(plan["board"]["height"])
+    edge = float(plan["board"].get("edge_clearance", 0.5))
+    pads = []
+    for fp in board.GetFootprints():
+        for pad in fp.Pads():
+            bb = pad.GetBoundingBox()
+            pads.append((pad.GetNetname(), pad.GetLayerSet(), (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))))
+    items = list(board.GetTracks())
+    segs = [(t, mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y)) for t in items
+            if not isinstance(t, pcbnew.PCB_VIA)]
+    vias = [(t.GetNetname(), mm(t.GetPosition().x), mm(t.GetPosition().y), mm(t.GetWidth()) / 2) for t in items
+            if isinstance(t, pcbnew.PCB_VIA)]
+    keepouts = [z for z in list(board.Zones()) + [z for fp in board.GetFootprints() for z in fp.Zones()]
+                if z.GetIsRuleArea() and z.GetDoNotAllowTracks()]
+
+    def in_keepout(ax, ay, bx, by, hw, layer) -> bool:
+        n = max(2, int(math.hypot(bx - ax, by - ay) / 0.05))
+        for z in keepouts:
+            if not z.IsOnLayer(layer):
+                continue
+            o = z.Outline()
+            for i in range(n + 1):
+                q = pcbnew.VECTOR2I(MM(ax + (bx - ax) * i / n), MM(ay + (by - ay) * i / n))
+                if o.Contains(q) or o.SquaredDistance(q) < MM(hw + 0.01) ** 2:
+                    return True
+        return False
+
+    widened = 0
+    for t, ax, ay, bx, by in segs:
+        net = t.GetNetname()
+        if net not in names or t.IsLocked() or mm(t.GetWidth()) >= target - 1e-6:
+            continue
+        layer = t.GetLayer()
+        cur = mm(t.GetWidth())
+        for cand in (target, (target + cur) / 2):
+            hw = cand / 2
+            if not all(x0 + edge + hw <= v <= x0 + w - edge - hw for v in (ax, bx)) or \
+                    not all(y0 + edge + hw <= v <= y0 + h - edge - hw for v in (ay, by)):
+                continue
+            ok = all(n == net or not ls.Contains(layer) or _box_seg_dist(b, ax, ay, bx, by) >= hw + clr
+                     for n, ls, b in pads)
+            ok = ok and all(n == net or _seg_point_dist(ax, ay, bx, by, vx, vy) >= hw + vr + clr for n, vx, vy, vr in vias)
+            ok = ok and all(o is t or o.GetNetname() == net or o.GetLayer() != layer or
+                            _seg_seg_dist(ax, ay, bx, by, cx, cy, dx, dy) >= hw + mm(o.GetWidth()) / 2 + clr
+                            for o, cx, cy, dx, dy in segs)
+            if ok and in_keepout(ax, ay, bx, by, hw, layer) and not in_keepout(ax, ay, bx, by, cur / 2, layer):
+                ok = False
+            if ok:
+                t.SetWidth(MM(cand))
+                widened += 1
+                break
+    return widened
 
 
 def remove_dangling(board) -> int:
@@ -1040,6 +1117,7 @@ def do_import(plan: dict) -> None:
     reapply_fanout(board, plan)
     trimmed = trim_track_ends(board)
     dangling = remove_dangling(board)
+    widened = widen_power_tracks(board, plan)
     hidden = tidy_silk(board, plan)
     if int(plan["board"].get("layers", 2)) == 2 and plan.get("planes", {}).get("B.Cu"):
         gnd = board.FindNet(plan["planes"]["B.Cu"])
@@ -1058,6 +1136,7 @@ def do_import(plan: dict) -> None:
             per_net[t.GetNetname()] = per_net.get(t.GetNetname(), 0.0) + mm(t.GetLength())
     print(json.dumps({"tracks": len(tracks) - len(vias), "vias": len(vias), "length_mm": round(length, 1),
                       "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling,
+                      "widened_power": widened,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
 
 
