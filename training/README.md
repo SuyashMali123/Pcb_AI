@@ -24,6 +24,18 @@ python -m data_pipeline.build_training_set                                      
 | dims | drawing pages of the downloaded package datasheets; used only when at least 3 labelled values, one a body size, are printed on the page, and only printed values are in the answer | JEDEC letter tables (mm, inch, both columns, min/max only, broken rows, distractor rows) and drawing callouts (`±`, `BSC`, `MAX`, stacked pairs) |
 | pins | pin-table pages of KiCad stock symbols' datasheets; used when at least 80% of the names are printed | TI-style (name first), number-first, grouped (`4-6 GND`), two-column tables |
 
+With the datasheets downloaded so far (2026-12-23) it gives:
+
+| split | dims real | dims synthetic | pins real | pins synthetic | total |
+|---|---|---|---|---|---|
+| train | 342 | 2,145 | 340 | 4,000 | 6,827 |
+| val | 35 | – | 47 | – | 82 |
+| test | 44 | – | 91 | – | 135 |
+
+Building takes about 12 minutes on an i5 (text extraction of ~1,700 PDFs, cached in `build/`).
+The untrained base model (0.5B, smoke test) scores 19% of dimensions and 28% of pin names right on
+test pages: the number to beat.
+
 Validation and test hold real pages only, split by datasheet; the 100-symbol pin evaluation sample
 is always test; nothing synthetic is made from a package or symbol whose datasheet is in
 validation or test. `data/training/stats.json` has the counts.
