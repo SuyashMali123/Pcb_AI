@@ -221,9 +221,10 @@ def cmd_part(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
-def cmd_schematic(args: argparse.Namespace) -> int:
+def _make_schematic(args: argparse.Namespace):
+    """spec -> (design, schematic path, output folder, name); None after printing an error."""
     from pcbai.design import DesignError, build_circuit, load_spec
-    from pcbai.schematic import SchematicError, compare_netlists, export_netlist, run_erc, write_schematic
+    from pcbai.schematic import SchematicError, write_schematic
 
     try:
         spec = load_spec(args.spec)
@@ -240,13 +241,17 @@ def cmd_schematic(args: argparse.Namespace) -> int:
                               company=spec.get("company", ""), rev=str(spec.get("rev", "1")))
     except (DesignError, SchematicError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 1
+        return None
     n_parts = len([r for r in d.circ.parts if not r.startswith("#")])
     print(f"wrote {sch}  ({n_parts} parts, {len(d.circ.nets)} nets)")
     for w in d.warnings:
         print(f"warning: {w}")
-    if args.no_check:
-        return 0
+    return d, sch, out, name
+
+
+def _check_schematic(d, sch: Path) -> bool:
+    from pcbai.schematic import compare_netlists, export_netlist, run_erc
+
     violations, _log = run_erc(sch)
     errors = [v for v in violations if v.get("severity") == "error"]
     for v in violations:
@@ -257,7 +262,56 @@ def cmd_schematic(args: argparse.Namespace) -> int:
         print(f"netlist: {pr}")
     print(f"check: ERC {len(errors)} errors, {len(violations) - len(errors)} warnings; "
           f"netlist {'matches the design' if not problems else 'DIFFERS'}")
-    return 0 if not errors and not problems else 1
+    return not errors and not problems
+
+
+def cmd_schematic(args: argparse.Namespace) -> int:
+    made = _make_schematic(args)
+    if made is None:
+        return 1
+    d, sch, _out, _name = made
+    if args.no_check:
+        return 0
+    return 0 if _check_schematic(d, sch) else 1
+
+
+def cmd_pcb(args: argparse.Namespace) -> int:
+    from pcbai.pcb import PcbError, build_pcb
+
+    made = _make_schematic(args)
+    if made is None:
+        return 1
+    d, sch, out, name = made
+    if not _check_schematic(d, sch):
+        print("error: fix the schematic first (ERC errors or netlist differences)", file=sys.stderr)
+        return 1
+    libraries = {}
+    own = args.spec.parent / "pcbai_lib" / "pcbai.pretty"
+    if own.is_dir():
+        libraries["pcbai"] = own
+    board = d.spec.get("board", {})
+    size = board.get("size_mm", ["?", "?"])
+    print(f"placing and routing {name} ({board.get('layers', 2)} layers, {size[0]} x {size[1]} mm) ...")
+    try:
+        rep = build_pcb(d, out, name, sch, libraries, passes=args.passes, outputs=not args.no_outputs)
+    except PcbError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    r = rep.routing
+    print(f"wrote {rep.pcb}")
+    print(f"routing: {r.get('tracks', 0)} tracks, {r.get('vias', 0)} vias "
+          f"({r.get('fanout_vias', 0)} plane fan-out), {r.get('length_mm', 0)} mm of track")
+    for key in ("violations", "unconnected", "parity", "footprint_internal"):
+        s_ = rep.drc.get(key, {})
+        print(f"DRC {key}: {s_.get('errors', 0)} errors, {s_.get('warnings', 0)} warnings "
+              f"{' '.join(s_.get('types', []))}".rstrip())
+    for w in rep.warnings:
+        print(f"warning: {w}")
+    for pr in rep.problems:
+        print(f"problem: {pr}")
+    if rep.outputs:
+        print(f"outputs: {len(rep.outputs)} files in {out} (fab/ holds gerbers, drill, BOM, positions)")
+    return 0 if not rep.problems else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -325,6 +379,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lib", action="append", default=[], help="extra .kicad_sym library (repeatable)")
     p.add_argument("--no-check", action="store_true", help="skip ERC and the netlist comparison")
     p.set_defaults(func=cmd_schematic)
+
+    p = sub.add_parser("pcb", help="design spec (YAML) -> schematic -> placed, routed, DRC-checked board")
+    p.add_argument("spec", type=Path, help="e.g. designs/example/spec.yaml")
+    p.add_argument("--out", type=Path, help="output folder (default build/designs/<name>)")
+    p.add_argument("--lib", action="append", default=[], help="extra .kicad_sym library (repeatable)")
+    p.add_argument("--passes", type=int, default=40, help="Freerouting pass limit (default 40)")
+    p.add_argument("--no-outputs", action="store_true", help="skip gerbers, drill, BOM, STEP and renders")
+    p.set_defaults(func=cmd_pcb)
 
     args = parser.parse_args(argv)
     return args.func(args)

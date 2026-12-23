@@ -104,6 +104,10 @@ class LibSymbol:
     is_power: bool
     fields: dict[str, tuple[float, float, str, int]] = field(default_factory=dict)  # name -> (x, y, justify, angle)
 
+    def node_flag(self, name: str) -> bool:
+        f = find(self.node, name)
+        return f is None or str(f[1]) == "yes"
+
     def text_boxes(self, values: dict[str, str]) -> list[tuple[float, float, float, float]]:
         """Screen-space boxes (relative to the origin) of the visible Reference/Value texts."""
         out = []
@@ -238,6 +242,7 @@ class Part:
     fields: dict[str, str] = field(default_factory=dict)
     datasheet: str = ""
     alternates: dict[str, str] = field(default_factory=dict)   # pin number -> alternate function shown
+    in_bom: bool | None = None                                 # None: as the library symbol says
 
 
 @dataclass
@@ -247,6 +252,7 @@ class Circuit:
     nets: dict[str, set[tuple[str, str]]] = field(default_factory=dict)   # net -> {(ref, pin number)}
     no_connects: set[tuple[str, str]] = field(default_factory=set)
     flag_nets: set[str] = field(default_factory=set)                     # extra nets that need PWR_FLAG
+    nc_nets: dict[str, set[tuple[str, str]]] = field(default_factory=dict)   # KiCad's unconnected-(...) nets
     blocks: dict[str, str] = field(default_factory=dict)                 # block id -> title
     block_notes: dict[str, list[str]] = field(default_factory=dict)      # block id -> design notes
     notes: list[str] = field(default_factory=list)
@@ -462,12 +468,14 @@ class _Writer:
 
     def instance(self, lib_id: str, ref: str, value: str, x: float, y: float, rot: int = 0,
                  footprint: str = "", datasheet: str = "", fields: dict[str, str] | None = None,
-                 power: bool = False, alternates: dict[str, str] | None = None) -> None:
+                 power: bool = False, alternates: dict[str, str] | None = None, bom: bool | None = None) -> None:
         sym = self.circ.lib().get(lib_id)
         self.lib_symbols.setdefault(lib_id, sym.node)
         x0, y0, x1, y1 = sym.body_box()
+        lib_bom = find(sym.node, "in_bom")
+        in_bom = (not power) and (bom if bom is not None else (lib_bom is None or str(lib_bom[1]) == "yes"))
         node: list = [Sym("symbol"), [Sym("lib_id"), lib_id], [Sym("at"), x, y, rot], [Sym("unit"), 1],
-                      [Sym("exclude_from_sim"), Sym("no")], [Sym("in_bom"), Sym("no" if power else "yes")],
+                      [Sym("exclude_from_sim"), Sym("no")], [Sym("in_bom"), Sym("yes" if in_bom else "no")],
                       [Sym("on_board"), Sym("no" if power else "yes")], [Sym("dnp"), Sym("no")],
                       [Sym("uuid"), new_uuid()]]
         if power:
@@ -578,7 +586,7 @@ def write_schematic(circ: Circuit, path: Path, title: str = "", company: str = "
         pl = positions[ref]
         sym = circ.lib().get(part.lib_id)
         w.instance(part.lib_id, ref, part.value, pl.x, pl.y, 0, part.footprint, part.datasheet, part.fields,
-                   alternates=part.alternates)
+                   alternates=part.alternates, bom=part.in_bom)
         done: set[tuple[float, float]] = set()
         stubs: list[tuple[str, int, int, float, float]] = []   # net, dx, dy, stub end x, y
         for p in sym.pins:

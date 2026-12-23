@@ -28,3 +28,5 @@ rag_index/
 
 # Generated outputs
 build/
+tools/
+logs/

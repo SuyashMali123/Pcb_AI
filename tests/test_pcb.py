@@ -1,0 +1,100 @@
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from pcbai.pcb import (FABS, _move_net_to_default_class, footprint_internal, strip_plane_nets,
+                       summarize_drc)
+
+DSN = """(pcb x
+  (network
+    (net GND
+      (pins C1-2 U1-7 U3-4)
+    )
+    (net +3V3
+      (pins C1-1 U3-3)
+    )
+    (net /SDA
+      (pins U1-46 U3-1)
+    )
+    (class kicad_default /SDA
+      (circuit
+      )
+    )
+    (class Power +3V3 GND VBUS
+      (circuit
+      )
+    )
+  )
+)
+"""
+
+
+class TestDsn(unittest.TestCase):
+    def test_strip_and_keep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "b.dsn"
+            f.write_text(DSN)
+            strip_plane_nets(f, {"GND", "+3V3"}, {"GND": {"U3-4", "C1-2"}})
+            text = f.read_text()
+        self.assertIn("(net GND\n      (pins C1-2 U3-4)", text)
+        self.assertNotIn("U1-7", text)
+        self.assertIn("(net +3V3\n      \n", text)               # all +3V3 pads reach the plane by vias
+        self.assertIn("(pins U1-46 U3-1)", text)                  # signal nets untouched
+        # the kept short hop moves to the thin default class
+        self.assertIn("(class kicad_default GND /SDA", text)
+        self.assertIn("(class Power +3V3 VBUS", text)
+
+    def test_move_class_quoted(self):
+        t = '(class kicad_default /A\n  (circuit\n(class USB /USB_D+ "/USB_D-"\n  (circuit'
+        out = _move_net_to_default_class(t, '"/USB_D-"')
+        self.assertIn('(class USB /USB_D+\n', out)
+        self.assertIn('(class kicad_default "/USB_D-" /A', out)
+
+
+class TestDrc(unittest.TestCase):
+    def v(self, typ, a, b, sev="error"):
+        return {"type": typ, "severity": sev, "items": [{"description": a}, {"description": b}]}
+
+    def test_footprint_internal(self):
+        self.assertTrue(footprint_internal(self.v("hole_clearance", "Pad B12 [GND] of J1 on F.Cu", "NPTH pad of J1")))
+        self.assertFalse(footprint_internal(self.v("hole_clearance", "Pad 1 of J1 on F.Cu", "Pad 2 of R3 on F.Cu")))
+        self.assertFalse(footprint_internal(self.v("clearance", "Track [GND] on F.Cu", "Pad 1 of J1 on F.Cu")))
+
+    def test_summary(self):
+        data = {"violations": [self.v("hole_clearance", "Pad B1 [GND] of J1 on F.Cu", "NPTH pad of J1"),
+                               self.v("clearance", "Track [A] on F.Cu", "Via [B] on F.Cu - B.Cu")],
+                "unconnected_items": [], "schematic_parity": []}
+        s = summarize_drc(data)
+        self.assertEqual(s["violations"]["errors"], 1)
+        self.assertEqual(s["footprint_internal"], {"errors": 0, "warnings": 1, "types": ["warning:hole_clearance"]})
+        self.assertEqual(s["unconnected"]["errors"], 0)
+
+    def test_fab_rules_sane(self):
+        for name, r in FABS.items():
+            self.assertGreaterEqual(r["track"], r["min_track"], name)
+            self.assertGreater(r["via_diameter"], r["via_drill"], name)
+            self.assertGreaterEqual(r["via_drill"], r["min_drill"], name)
+
+
+HAVE_TOOLS = bool(shutil.which("java")) and (bool(shutil.which("kicad-cli")) or bool(shutil.which("flatpak")))
+
+
+@unittest.skipUnless(HAVE_TOOLS and Path("tools").exists(), "KiCad + Java + Freerouting needed (slow end-to-end test)")
+class TestBoardEndToEnd(unittest.TestCase):
+    def test_example_board_is_clean(self):
+        from pcbai.design import build_circuit, load_spec
+        from pcbai.pcb import build_pcb
+        from pcbai.schematic import write_schematic
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            d = build_circuit(load_spec(Path("designs/example/spec.yaml")))
+            sch = write_schematic(d.circ, out / "node.kicad_sch")
+            rep = build_pcb(d, out, "node", sch, outputs=False)
+        for key in ("violations", "unconnected", "parity"):
+            self.assertEqual(rep.drc[key]["errors"], 0, (key, rep.drc))
+        self.assertGreater(rep.routing["tracks"], 50)
+
+
+if __name__ == "__main__":
+    unittest.main()

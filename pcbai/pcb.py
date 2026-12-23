@@ -1,0 +1,366 @@
+"""Design -> placed, routed and checked KiCad board, plus fabrication outputs.
+
+Steps (each one checked):
+  1. plan: parts, footprints, nets, board size/layers, design rules from the fab profile;
+  2. KiCad (its own Python, pcbnew): footprints, nets, placement, outline, planes, DSN export;
+  3. Freerouting (Java, headless) routes the DSN -> SES;
+  4. KiCad: SES import, zone fill, silkscreen tidy;
+  5. kicad-cli DRC with schematic parity: no errors and no unconnected items allowed;
+  6. outputs: Gerbers + drill, pick-and-place, BOM, STEP, 3D renders.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pcbai.design import Design
+from pcbai.kicad import FLATPAK_APP, kicad_cli_command
+
+KICAD_SIDE = Path(__file__).resolve().parent / "kicad_side" / "board.py"
+FREEROUTING_VERSION = "1.9.0"   # stops after a pass limit and writes a complete session (2.x does not)
+TOOLS_DIRS = [Path(__file__).resolve().parents[1] / "tools", Path.home() / ".cache" / "pcbai"]
+
+# Design rules: values used for routing, comfortably above the fab's minimums.
+FABS = {
+    "jlcpcb_4layer": {"min_track": 0.09, "min_clearance": 0.09, "min_via": 0.45, "min_drill": 0.2,
+                      "track": 0.15, "clearance": 0.15, "via_diameter": 0.6, "via_drill": 0.3},
+    "jlcpcb_2layer": {"min_track": 0.127, "min_clearance": 0.127, "min_via": 0.5, "min_drill": 0.3,
+                      "track": 0.25, "clearance": 0.2, "via_diameter": 0.7, "via_drill": 0.35},
+    "default": {"min_track": 0.127, "min_clearance": 0.127, "min_via": 0.5, "min_drill": 0.3,
+                "track": 0.25, "clearance": 0.2, "via_diameter": 0.7, "via_drill": 0.35},
+}
+
+
+class PcbError(RuntimeError):
+    pass
+
+
+@dataclass
+class PcbReport:
+    pcb: Path
+    placed: dict = field(default_factory=dict)
+    routing: dict = field(default_factory=dict)
+    drc: dict = field(default_factory=dict)
+    outputs: list[Path] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+# ----------------------------------------------------------------------------- tools
+
+def kicad_python_command(paths: list[Path]) -> list[str]:
+    """Python that can `import pcbnew`: KiCad's Flatpak, or a system python with KiCad."""
+    for py in ("python3", "python"):
+        exe = shutil.which(py)
+        if exe and subprocess.run([exe, "-c", "import pcbnew"], capture_output=True).returncode == 0:
+            return [exe]
+    if shutil.which("flatpak") and subprocess.run(["flatpak", "info", FLATPAK_APP], capture_output=True).returncode == 0:
+        cmd = ["flatpak", "run"]
+        for p in paths:
+            cmd.append(f"--filesystem={p.resolve()}")
+        return cmd + ["--command=python3", FLATPAK_APP]
+    raise PcbError("no Python with KiCad's pcbnew module found (install KiCad 9+)")
+
+
+def java_class_version() -> int:
+    java = shutil.which("java")
+    if not java:
+        raise PcbError("Java not found: install a JDK (21 or newer) for Freerouting")
+    out = subprocess.run([java, "-version"], capture_output=True, text=True).stderr
+    m = re.search(r'version "(\d+)', out)
+    major = int(m.group(1)) if m else 17
+    return major + 44
+
+
+def freerouting_jar() -> Path:
+    name = f"freerouting-{FREEROUTING_VERSION}.jar"
+    for d in TOOLS_DIRS:
+        if (d / name).exists():
+            return d / name
+    if java_class_version() < 61:
+        raise PcbError("Freerouting needs Java 17 or newer")
+    dest = TOOLS_DIRS[1] / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://github.com/freerouting/freerouting/releases/download/v{FREEROUTING_VERSION}/{name}"
+    print(f"downloading Freerouting {FREEROUTING_VERSION} -> {dest}")
+    urllib.request.urlretrieve(url, dest)
+    return dest
+
+
+def run_kicad_side(stage: str, plan_file: Path, out_dir: Path, extra: list[Path]) -> dict:
+    cmd = kicad_python_command([out_dir, KICAD_SIDE.parent, *extra]) + [str(KICAD_SIDE), stage, str(plan_file.resolve())]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if proc.returncode != 0:
+        log = "\n".join(ln for ln in (proc.stdout + proc.stderr).splitlines() if "swig/python detected" not in ln)
+        raise PcbError(f"KiCad {stage} failed:\n{log[-3000:]}")
+    last = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
+    return json.loads(last[-1]) if last else {}
+
+
+def strip_plane_nets(dsn: Path, plane_nets: set[str], keep: dict[str, set[str]] | None = None) -> None:
+    """Plane nets' pads are fanned out to the planes already: drop them from the router's
+    net list, except pads that got no via (kept with their nearest fanned-out partner)."""
+    text = dsn.read_text(encoding="utf-8")
+    for net in plane_nets:
+        name = re.escape(net if re.fullmatch(r"[\w.+-]+", net) and not net[0].isdigit() else f'"{net}"')
+        pins = " ".join(sorted((keep or {}).get(net, set())))
+        repl = (r"\1(pins " + pins + ")") if pins else r"\1"
+        text = re.sub(r"(\(net " + name + r"\s*)\(pins[^)]*\)", lambda m: m.expand(repl), text)
+        if pins:
+            # what is left of a plane net is a short hop from a small pad to its partner: route it
+            # with the default (thin) class, a wide power track would not fit the pad
+            text = _move_net_to_default_class(text, name)
+    dsn.write_text(text, encoding="utf-8")
+
+
+def _move_net_to_default_class(text: str, name: str) -> str:
+    """Move a net from its (class ...) to kicad_default in a Specctra DSN."""
+    tok = r"(?<=[\s(])" + name + r"(?=[\s)]|$)"
+
+    def drop(m: re.Match) -> str:
+        head = m.group(0)
+        return re.sub(r"\s+" + tok, "", head, count=1) if m.group(1) != "kicad_default" else head
+    # class headers: "(class NAME net net ...\n  (circuit" -- only the net list part
+    text = re.sub(r"\(class (\S+)((?:\s+(?:\"[^\"]*\"|[^\s()]+))+)", drop, text)
+    if not re.search(r"\(class kicad_default(?:\s+(?:\"[^\"]*\"|[^\s()]+))*\s+" + tok, text):
+        text = text.replace("(class kicad_default", "(class kicad_default " + name.replace("\\", ""), 1)
+    return text
+
+
+NO_NETWORK = ["-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=9", "-Dhttps.proxyHost=127.0.0.1",
+              "-Dhttps.proxyPort=9", "-Djava.net.useSystemProxies=false"]
+
+
+def route(dsn: Path, ses: Path, passes: int = 40, timeout_s: int = 1800) -> str:
+    """Freerouting 1.9, headless; analytics off and Java's network blocked (a dead proxy), so
+    nothing about the design leaves the machine. It stops when done or after `passes`."""
+    jar = freerouting_jar()
+    cmd = ["java", *NO_NETWORK, "-jar", str(jar), "-de", str(dsn.resolve()), "-do", str(ses.resolve()),
+           "-mp", str(passes), "-dct", "0", "-da"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=dsn.parent)
+    if not ses.exists():
+        raise PcbError(f"Freerouting produced no session file:\n{(proc.stdout + proc.stderr)[-3000:]}")
+    return proc.stdout + proc.stderr
+
+
+# ----------------------------------------------------------------------------- plan
+
+def kicad_net_names(d: Design, sch: Path | None) -> dict[str, str]:
+    """Intended net -> the name KiCad gives it in the schematic ('/USB_D+' for local labels)."""
+    if sch is None:
+        return {n: n for n in d.circ.nets}
+    from pcbai.schematic import export_netlist
+    actual = export_netlist(sch)
+    by_pins = {frozenset(p for p in pins if p[0] in d.circ.parts): name for name, pins in actual.items()}
+    out = {}
+    for net, pins in d.circ.nets.items():
+        out[net] = by_pins.get(frozenset(pins), net)
+    for name, pins in actual.items():   # no-connect pins: KiCad names them unconnected-(...)
+        if name.startswith("unconnected-"):
+            out[name] = name
+            d.circ.nc_nets[name] = set(pins)
+    return out
+
+
+def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | None = None,
+              sch: Path | None = None) -> dict:
+    spec = d.spec
+    kn = kicad_net_names(d, sch)
+    board = spec.get("board", {})
+    size = board.get("size_mm", [50, 40])
+    layers = int(board.get("layers", 2))
+    fab = FABS.get(spec.get("fab", ""), FABS["default"] if layers == 2 else FABS["jlcpcb_4layer"])
+    circ = d.circ
+    parts = []
+    for ref, p in circ.parts.items():
+        if not p.footprint:
+            raise PcbError(f"{ref} ({p.value}) has no footprint")
+        fields = dict(p.fields)
+        lib_sym = circ.lib().get(p.lib_id)
+        in_bom = p.in_bom if p.in_bom is not None else lib_sym.node_flag("in_bom")
+        parts.append({"ref": ref, "value": p.value, "footprint": p.footprint, "block": p.block,
+                      "fields": fields, "in_bom": in_bom, "datasheet": p.datasheet or "~"})
+    nets = {kn[n]: sorted([list(m) for m in members]) for n, members in circ.nets.items()}
+    for n, members in circ.nc_nets.items():
+        nets[n] = sorted([list(m) for m in members])
+    rails = [n for n in d.rails if n != "VBUS"]
+    power_nets = sorted({kn[n] for n in circ.nets if n in {"GND", "VBUS", *rails} or n.startswith("SW_")})
+    classes = {"Power": {"track": 0.5 if layers > 2 else 0.6, "clearance": fab["clearance"], "nets": power_nets}}
+    if "USB_D+" in circ.nets:
+        classes["USB"] = {"track": 0.2, "diff_gap": 0.15, "clearance": fab["clearance"],
+                          "nets": [kn["USB_D+"], kn["USB_D-"]]}
+    planes = {}
+    if layers >= 4:
+        main_rail = next((r for r in rails if 3.0 <= d.rails[r] <= 3.6), rails[0] if rails else None)
+        planes["In1.Cu"] = kn.get("GND", "GND")
+        if main_rail:
+            planes["In2.Cu"] = kn.get(main_rail, main_rail)
+    holes = board.get("mounting_holes", {}) or {}
+    constraints = spec.get("constraints", {}) or {}
+    hot = [r for r, p in circ.parts.items() if p.block.startswith(("buck_", "ldo_"))]
+    sensitive = [r for r, p in circ.parts.items() if p.block.startswith("i2c_device_") and
+                 re.search(r"temp|humid|sensor", circ.blocks.get(p.block, ""), re.I)]
+    rules = dict(fab)
+    rules.update({"classes": classes, "zone_clearance": 0.25, "zone_min_width": 0.2, "silk_text": 0.8,
+                  "silk_line": 0.12})
+    return {
+        "name": name,
+        "pcb": str((out_dir / f"{name}.kicad_pcb").resolve()),
+        "dsn": str((out_dir / f"{name}.dsn").resolve()),
+        "ses": str((out_dir / f"{name}.ses").resolve()),
+        "fanout_file": str((out_dir / f"{name}.fanout.json").resolve()),
+        "board": {"width": float(size[0]), "height": float(size[1]), "layers": layers,
+                  "thickness": float(board.get("thickness_mm", 1.6)),
+                  "edge_clearance": float(constraints.get("keep_out_mm", 0.5)),
+                  "hole_inset": float(holes.get("inset_mm", 3.5))},
+        "rules": rules,
+        "parts": parts,
+        "nets": nets,
+        "planes": planes,
+        "edge_parts": list(constraints.get("connectors_on_edge", []) or []),
+        "hot_parts": hot,
+        "thermal_sensitive": sensitive,
+        "libraries": {k: str(v.resolve()) for k, v in (libraries or {}).items()},
+    }
+
+
+# ----------------------------------------------------------------------------- checks
+
+def run_drc(pcb: Path, parity: bool = True) -> dict:
+    cmd = kicad_cli_command([pcb.parent])
+    if cmd is None:
+        raise PcbError("kicad-cli not found")
+    out = pcb.parent / f"{pcb.stem}_drc.json"
+    args = ["pcb", "drc", "--format", "json", "--severity-all", "-o", str(out.resolve())]
+    if parity:
+        args.append("--schematic-parity")
+    proc = subprocess.run(cmd + args + [str(pcb.resolve())], capture_output=True, text=True, timeout=900)
+    if not out.exists():
+        raise PcbError(f"DRC did not run: {proc.stdout}{proc.stderr}")
+    data = json.loads(out.read_text(encoding="utf-8"))
+    return data
+
+
+FOOTPRINT_INTERNAL = {"hole_clearance", "clearance", "silk_over_copper", "silk_overlap", "solder_mask_bridge"}
+
+
+def _owner(desc: str) -> str | None:
+    m = re.search(r" of (\w+)(?: on |$)", desc)
+    return m.group(1) if m else None
+
+
+def footprint_internal(v: dict) -> bool:
+    """A violation between two items of the same library footprint (its land pattern as
+    published by the manufacturer), not something placement or routing caused."""
+    items = v.get("items", [])
+    if v.get("type") not in FOOTPRINT_INTERNAL or len(items) != 2:
+        return False
+    owners = [_owner(i.get("description", "")) for i in items]
+    return owners[0] is not None and owners[0] == owners[1] and all("Pad" in i.get("description", "") or
+                                                                     "NPTH" in i.get("description", "")
+                                                                     for i in items)
+
+
+def summarize_drc(data: dict) -> dict:
+    viol = data.get("violations", [])
+    groups = {"violations": [v for v in viol if not footprint_internal(v)],
+              "footprint_internal": [dict(v, severity="warning") for v in viol if footprint_internal(v)],
+              "unconnected": data.get("unconnected_items", []),
+              "parity": data.get("schematic_parity", [])}
+    out = {}
+    for key, items in groups.items():
+        errs = [v for v in items if v.get("severity") == "error"]
+        warns = [v for v in items if v.get("severity") == "warning"]
+        out[key] = {"errors": len(errs), "warnings": len(warns),
+                    "types": sorted({f"{v.get('severity')}:{v.get('type')}" for v in items})}
+    return out
+
+
+# ----------------------------------------------------------------------------- outputs
+
+def fabrication_outputs(pcb: Path, sch: Path | None, layers: int = 2) -> list[Path]:
+    cmd = kicad_cli_command([pcb.parent])
+    fab = pcb.parent / "fab"
+    fab.mkdir(exist_ok=True)
+    produced: list[Path] = []
+    copper = ["F.Cu"] + [f"In{i}.Cu" for i in range(1, layers - 1)] + ["B.Cu"]
+    fab_layers = copper + ["F.Paste", "B.Paste", "F.Silkscreen", "B.Silkscreen", "F.Mask", "B.Mask", "Edge.Cuts"]
+    for old in fab.glob(f"{pcb.stem}-*.g*"):
+        old.unlink()
+    jobs = [
+        ["pcb", "export", "gerbers", "-o", str(fab.resolve()) + "/", "--layers", ",".join(fab_layers),
+         str(pcb.resolve())],
+        ["pcb", "export", "drill", "-o", str(fab.resolve()) + "/", "--generate-map", str(pcb.resolve())],
+        ["pcb", "export", "pos", "-o", str((fab / f"{pcb.stem}-pos.csv").resolve()), "--format", "csv",
+         "--units", "mm", "--side", "both", str(pcb.resolve())],
+        ["pcb", "export", "step", "-o", str((pcb.parent / f"{pcb.stem}.step").resolve()), "--subst-models",
+         "--force", str(pcb.resolve())],
+        ["pcb", "render", "-o", str((pcb.parent / f"{pcb.stem}_top.png").resolve()), "--side", "top",
+         "--width", "1600", "--height", "1200", "--quality", "high", str(pcb.resolve())],
+        ["pcb", "render", "-o", str((pcb.parent / f"{pcb.stem}_bottom.png").resolve()), "--side", "bottom",
+         "--width", "1600", "--height", "1200", "--quality", "high", str(pcb.resolve())],
+    ]
+    if sch is not None:
+        jobs.append(["sch", "export", "bom", "-o", str((fab / f"{pcb.stem}-bom.csv").resolve()),
+                     "--fields", "Reference,Value,Footprint,MPN,${QUANTITY}", "--group-by", "Value,Footprint,MPN",
+                     "--exclude-dnp", str(sch.resolve())])
+        jobs.append(["sch", "export", "pdf", "-o", str((pcb.parent / f"{sch.stem}_schematic.pdf").resolve()),
+                     str(sch.resolve())])
+    for job in jobs:
+        subprocess.run(cmd + job, capture_output=True, text=True, timeout=900)
+    for p in sorted(fab.iterdir()) + sorted(pcb.parent.glob(f"{pcb.stem}*.png")) + \
+            sorted(pcb.parent.glob("*.step")) + sorted(pcb.parent.glob("*.pdf")):
+        produced.append(p)
+    return produced
+
+
+def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: dict[str, Path] | None = None,
+              passes: int = 40, outputs: bool = True) -> PcbReport:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plan = make_plan(d, out_dir, name, libraries, sch)
+    plan_file = out_dir / f"{name}.plan.json"
+    plan_file.write_text(json.dumps(plan, indent=1), encoding="utf-8")
+    extra = list((libraries or {}).values())
+    rep = PcbReport(Path(plan["pcb"]))
+    for f in (plan["ses"],):
+        Path(f).unlink(missing_ok=True)
+    placed = run_kicad_side("place", plan_file, out_dir, extra)
+    rep.placed = placed.get("placed", {})
+    rep.routing["fanout_vias"] = placed.get("fanout_vias", 0)
+    if placed.get("fanout_failed"):
+        rep.warnings.append("no room for a plane via at " + ", ".join(placed["fanout_failed"]) +
+                            "; routed to the nearest pad of the same net instead")
+    keep: dict[str, set[str]] = {}
+    for net, a, b in placed.get("route_pairs", []):
+        keep.setdefault(net, set()).update({a, b})
+    strip_plane_nets(Path(plan["dsn"]), {n for k, n in plan["planes"].items() if k not in ("F.Cu", "B.Cu")}, keep)
+    log = route(Path(plan["dsn"]), Path(plan["ses"]), passes=passes)
+    (out_dir / f"{name}_freerouting.log").write_text(log, encoding="utf-8")
+    rep.routing.update(run_kicad_side("import", plan_file, out_dir, extra))
+
+    pro = out_dir / f"{name}.kicad_pro"
+    if not pro.exists():
+        pro.write_text(json.dumps({"meta": {"filename": pro.name, "version": 1}}, indent=2) + "\n", encoding="utf-8")
+    data = run_drc(rep.pcb, parity=sch is not None)
+    rep.drc = summarize_drc(data)
+    for key, s in rep.drc.items():
+        if s["errors"]:
+            rep.problems.append(f"DRC {key}: {s['errors']} errors ({', '.join(t for t in s['types'] if t.startswith('error'))})")
+        if s["warnings"]:
+            rep.warnings.append(f"DRC {key}: {s['warnings']} warnings ({', '.join(t for t in s['types'] if t.startswith('warning'))})")
+    usb = plan["rules"]["classes"].get("USB", {}).get("nets")
+    if usb and usb[0] in rep.routing.get("net_length", {}):
+        lp, ln = rep.routing["net_length"][usb[0]], rep.routing["net_length"].get(usb[1], 0)
+        rep.routing["usb_mismatch_mm"] = round(abs(lp - ln), 2)
+        # full speed (12 Mbit/s): a few mm do not matter; high speed would need < ~1.5 mm
+        if abs(lp - ln) > 10:
+            rep.warnings.append(f"USB_D+/USB_D- length mismatch {abs(lp - ln):.1f} mm (over 10 mm)")
+    if outputs:
+        rep.outputs = fabrication_outputs(rep.pcb, sch, int(plan["board"]["layers"]))
+    return rep

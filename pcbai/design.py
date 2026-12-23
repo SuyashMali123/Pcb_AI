@@ -28,7 +28,7 @@ from pathlib import Path
 
 import yaml
 
-from pcbai.kicadlib import find_footprint, find_symbol
+from pcbai.kicadlib import find_footprint, find_symbol, footprint_attrs
 from pcbai.schematic import Circuit, SchematicError, SymbolLibrary
 from pcbai.sexpr import find, find_all, walk
 
@@ -480,6 +480,10 @@ def iface_swd(d: Design, spec: dict) -> None:
     c.blocks.setdefault(blk, f"SWD debug ({label})")
     sym = c.lib().get(lib_id)
     fp = sym.props.get("Footprint") or "Connector_PinHeader_1.27mm:PinHeader_2x05_P1.27mm_Vertical_SMD"
+    if "TC2030" in fp and not spec.get("legs", False):
+        # the legged footprint's holes box the pads in; the no-legs pattern routes at 0.15 mm
+        fp = fp.replace("IDC-FP", "IDC-NL")
+        d.note(blk, "TC2030-IDC-NL footprint (cable held by a TC2030-CLIP); legs: true in the spec for IDC-FP")
     j = c.add("J", lib_id, label, fp, blk)
     pins = assign_pins(d, ["SYS_SWDIO", "SYS_SWCLK"], "SWD")
     mcu_connect(d, "SWDIO", *pins["SYS_SWDIO"])
@@ -580,4 +584,7 @@ def build_circuit(spec: dict, extra_libs: list[Path] | None = None) -> Design:
         circ.block_notes[blk] = notes
     if "VBUS" in circ.nets:
         circ.flag_nets.add("VBUS")
+    for part in circ.parts.values():  # footprint-only items (test pads, Tag-Connect) stay out of the BOM
+        if part.footprint and "exclude_from_bom" in footprint_attrs(part.footprint):
+            part.in_bom = False
     return d

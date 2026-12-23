@@ -1,0 +1,929 @@
+"""Board builder that runs inside KiCad's own Python (needs `pcbnew`, stdlib only).
+
+    python3 board.py place  plan.json   # footprints, nets, placement, outline, planes -> .kicad_pcb + .dsn
+    python3 board.py import plan.json   # routed .ses -> tracks/vias, zone fill, tidy silkscreen
+
+The plan (JSON) is written by pcbai/pcb.py. Placement is deterministic:
+  1. mounting holes at the corners, edge connectors flush with the board edge
+     (their footprint's "PCB Edge" marker on the outline);
+  2. each schematic block becomes a cluster: its main part, then every support part as
+     close as possible to the pin it serves (decoupling capacitor next to its own supply
+     pin, feedback divider next to FB, ...), rotated so the connecting pad faces that pin;
+  3. clusters are placed on the board where their connections to already placed
+     clusters are shortest; temperature sensors keep away from regulators.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import math
+import os
+import sys
+
+import pcbnew
+
+# KiCad's SWIG objects removed from a board must not be freed by Python (double free in some
+# builds): keep them referenced, no cyclic GC, and leave with os._exit after saving.
+gc.disable()
+_KEEP: list = []
+
+MM = pcbnew.FromMM
+SPACING = 0.5          # courtyard to courtyard inside a cluster, mm
+CLUSTER_GAP = 1.5      # between clusters (routing channels), mm
+GRID = 0.25
+FP_DIRS = [os.environ.get("KICAD10_FOOTPRINT_DIR"), os.environ.get("KICAD9_FOOTPRINT_DIR"),
+           "/app/extensions/Library/footprints", "/usr/share/kicad/footprints",
+           "/usr/local/share/kicad/footprints", "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints",
+           "C:/Program Files/KiCad/10.0/share/kicad/footprints", "C:/Program Files/KiCad/9.0/share/kicad/footprints"]
+GROUND = {"GND", "GNDA", "GNDD", "GNDPWR"}
+
+
+def mm(v: int) -> float:
+    return pcbnew.ToMM(v)
+
+
+def load_fp(fp_id: str, libs: dict[str, str]):
+    lib, name = fp_id.split(":", 1)
+    dirs = [libs[lib]] if lib in libs else [os.path.join(d, lib + ".pretty") for d in FP_DIRS if d]
+    for d in dirs:
+        if os.path.exists(os.path.join(d, name + ".kicad_mod")):
+            fp = pcbnew.FootprintLoad(d, name)
+            if fp is not None:
+                fp.SetFPID(pcbnew.LIB_ID(lib, name))
+                return fp
+    raise SystemExit(f"footprint {fp_id} not found (searched {', '.join(dirs)})")
+
+
+# ----------------------------------------------------------------------------- geometry
+
+class Part:
+    def __init__(self, ref: str, fp, block: str):
+        self.ref, self.fp, self.block = ref, fp, block
+        self.geo: dict[int, tuple[tuple[float, float, float, float], dict[str, tuple[float, float]]]] = {}
+        for rot in (0, 90, 180, 270):
+            fp.SetPosition(pcbnew.VECTOR2I(0, 0))
+            fp.SetOrientationDegrees(rot)
+            if hasattr(fp, "BuildCourtyardCaches"):
+                fp.BuildCourtyardCaches()
+            cy = fp.GetCourtyard(pcbnew.F_CrtYd)
+            bb = cy.BBox() if cy.OutlineCount() else fp.GetBoundingBox(False)
+            box = (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
+            pads: dict[str, tuple[float, float]] = {}
+            for pad in fp.Pads():
+                if pad.GetNumber():
+                    pads.setdefault(pad.GetNumber(), (mm(pad.GetPosition().x), mm(pad.GetPosition().y)))
+            self.geo[rot] = (box, pads)
+        fp.SetOrientationDegrees(0)
+        self.x = self.y = 0.0
+        self.rot = 0
+        self.placed = False
+        self.n_pads = len({p.GetNumber() for p in fp.Pads() if p.GetNumber()})
+
+    def box(self, x: float | None = None, y: float | None = None, rot: int | None = None):
+        x = self.x if x is None else x
+        y = self.y if y is None else y
+        (x0, y0, x1, y1), _ = self.geo[self.rot if rot is None else rot]
+        return (x + x0, y + y0, x + x1, y + y1)
+
+    def pad(self, num: str, x: float | None = None, y: float | None = None, rot: int | None = None):
+        _, pads = self.geo[self.rot if rot is None else rot]
+        px, py = pads[num]
+        return ((self.x if x is None else x) + px, (self.y if y is None else y) + py)
+
+    def edge_marker(self) -> float | None:
+        """Local y of the footprint's 'PCB Edge' marker (rotation 0), if it has one."""
+        for item in self.fp.GraphicalItems():
+            if isinstance(item, pcbnew.PCB_TEXT) and "edge" in item.GetText().lower():
+                return mm(item.GetPosition().y - self.fp.GetPosition().y)
+        return None
+
+
+def overlaps(a, b, gap: float = SPACING) -> bool:
+    return not (a[2] + gap <= b[0] or b[2] + gap <= a[0] or a[3] + gap <= b[1] or b[3] + gap <= a[1])
+
+
+def inside(a, area) -> bool:
+    return a[0] >= area[0] and a[1] >= area[1] and a[2] <= area[2] and a[3] <= area[3]
+
+
+# ----------------------------------------------------------------------------- placement
+
+class Placer:
+    def __init__(self, plan: dict, parts: dict[str, Part], pad_net: dict[tuple[str, str], str]):
+        b = plan["board"]
+        self.x0, self.y0 = 100.0, 100.0
+        self.w, self.h = float(b["width"]), float(b["height"])
+        e = float(b.get("edge_clearance", 0.5))
+        self.area = (self.x0 + e, self.y0 + e, self.x0 + self.w - e, self.y0 + self.h - e)
+        self.parts, self.pad_net = parts, pad_net
+        self.plan = plan
+        self.obstacles: list[tuple[float, float, float, float]] = []
+        self.net_parts: dict[str, set[str]] = {}
+        for (ref, _num), net in pad_net.items():
+            self.net_parts.setdefault(net, set()).add(ref)
+
+    def nets_of(self, ref: str) -> set[str]:
+        return {n for (r, _p), n in self.pad_net.items() if r == ref}
+
+    def commit(self, p: Part, x: float, y: float, rot: int) -> None:
+        p.x, p.y, p.rot, p.placed = x, y, rot, True
+        self.obstacles.append(p.box())
+
+    def free(self, box, extra: list | None = None) -> bool:
+        if not inside(box, self.area):
+            return False
+        return not any(overlaps(box, o) for o in self.obstacles + (extra or []))
+
+    # fixed items -------------------------------------------------------------
+    def place_holes(self, refs: list[str], inset: float) -> None:
+        corners = [(self.x0 + inset, self.y0 + inset), (self.x0 + self.w - inset, self.y0 + inset),
+                   (self.x0 + inset, self.y0 + self.h - inset), (self.x0 + self.w - inset, self.y0 + self.h - inset)]
+        for ref, (x, y) in zip(refs, corners):
+            p = self.parts[ref]
+            p.x, p.y, p.rot, p.placed = x, y, 0, True
+            self.obstacles.append(p.box())
+
+    def place_edge(self, ref: str, side: str = "top", along: float = 0.5) -> None:
+        p = self.parts[ref]
+        m = p.edge_marker()
+        rot = {"top": 180, "bottom": 0, "left": 270, "right": 90}[side] if m is not None and m > 0 else \
+            {"top": 0, "bottom": 180, "left": 90, "right": 270}[side]
+        (bx0, by0, bx1, by1), _ = p.geo[rot]
+        cx = self.x0 + self.w * along
+        cy = self.y0 + self.h * along
+        if m is not None:
+            off = abs(m)
+            pos = {"top": (cx, self.y0 + off), "bottom": (cx, self.y0 + self.h - off),
+                   "left": (self.x0 + off, cy), "right": (self.x0 + self.w - off, cy)}[side]
+        else:
+            pos = {"top": (cx, self.y0 - by0), "bottom": (cx, self.y0 + self.h - by1),
+                   "left": (self.x0 - bx0, cy), "right": (self.x0 + self.w - bx1, cy)}[side]
+        # slide along the edge until it clears the mounting holes
+        for step in range(0, 200):
+            for sgn in (1, -1):
+                dx = sgn * step * GRID if side in ("top", "bottom") else 0
+                dy = sgn * step * GRID if side in ("left", "right") else 0
+                x, y = pos[0] + dx, pos[1] + dy
+                box = p.box(x, y, rot)
+                if not any(overlaps(box, o) for o in self.obstacles):
+                    p.x, p.y, p.rot, p.placed = x, y, rot, True
+                    self.obstacles.append(box)
+                    return
+        raise SystemExit(f"no room for {ref} on the {side} edge")
+
+    # clusters ----------------------------------------------------------------
+    def best_spot(self, p: Part, targets: list[tuple[tuple[float, float], str]], near: tuple[float, float],
+                  local: list | None, use_area: bool, radius: float = 18.0):
+        """Best (x, y, rot) for p: its pads on each target net close to the target points."""
+        best = None
+        rots = (0, 90, 180, 270)
+        step = GRID
+        n = int(radius / step)
+        cands = sorted(((i * step, j * step) for i in range(-n, n + 1) for j in range(-n, n + 1)),
+                       key=lambda d: d[0] * d[0] + d[1] * d[1])
+        for dx, dy in cands:
+            dist0 = math.hypot(dx, dy)
+            if best is not None and dist0 > best[0] + 6:
+                break
+            x, y = near[0] + dx, near[1] + dy
+            for rot in rots:
+                box = p.box(x, y, rot)
+                if use_area:
+                    if not self.free(box, local):
+                        continue
+                elif any(overlaps(box, o) for o in (local or [])):
+                    continue
+                cost = 0.0
+                for (tx, ty), num in targets:
+                    px, py = p.pad(num, x, y, rot)
+                    cost += math.hypot(px - tx, py - ty)
+                cost += 0.05 * (rot % 180 != 0)
+                if best is None or cost < best[0]:
+                    best = (cost, x, y, rot)
+        return best
+
+    def cluster(self, block_refs: list[str]) -> None:
+        refs = sorted(block_refs, key=lambda r: -self.parts[r].n_pads)
+        placed_in_block = [r for r in refs if self.parts[r].placed]
+        anchor = placed_in_block[0] if placed_in_block else refs[0]
+        a = self.parts[anchor]
+        absolute = a.placed
+        if not absolute:
+            a.x, a.y, a.rot = 0.0, 0.0, 0
+        local_boxes = [] if absolute else [a.box()]
+        members = [anchor]
+        assigned: dict[str, int] = {}
+        a_nets = {}
+        for num in a.geo[a.rot][1]:
+            net = self.pad_net.get((anchor, num))
+            if net:
+                a_nets.setdefault(net, []).append(num)
+        rest = [r for r in refs if r != anchor and not self.parts[r].placed]
+
+        def link(r):
+            shared = (self.nets_of(r) & set(a_nets)) - GROUND
+            return (-len(shared), r)
+        for r in sorted(rest, key=link):
+            p = self.parts[r]
+            targets = []
+            for num in p.geo[0][1]:
+                net = self.pad_net.get((r, num))
+                if net is None:
+                    continue
+                if net in a_nets and net not in GROUND:
+                    pads = a_nets[net]
+                    apad = min(pads, key=lambda q: assigned.get(q, 0))
+                    assigned[apad] = assigned.get(apad, 0) + 1
+                    targets.append((a.pad(apad), num))
+                    # a two-pin part between this pin and ground (decoupling): its ground pad
+                    # goes to the anchor's nearest ground pin
+                    if len(p.geo[0][1]) == 2:
+                        other = next(q for q in p.geo[0][1] if q != num)
+                        gnet = self.pad_net.get((r, other))
+                        if gnet in GROUND and gnet in a_nets:
+                            sx, sy = a.pad(apad)
+                            g = min(a_nets[gnet], key=lambda q: math.hypot(a.pad(q)[0] - sx, a.pad(q)[1] - sy))
+                            if math.hypot(a.pad(g)[0] - sx, a.pad(g)[1] - sy) < 4.0:
+                                targets.append((a.pad(g), other))
+                else:  # nets to other members of the block
+                    others = [m for m in members if m != anchor and any(
+                        self.pad_net.get((m, q)) == net for q in self.parts[m].geo[self.parts[m].rot][1])]
+                    if others and net not in GROUND:
+                        m = self.parts[others[0]]
+                        q = next(q for q in m.geo[m.rot][1] if self.pad_net.get((others[0], q)) == net)
+                        targets.append((m.pad(q), num))
+            if not targets:
+                targets = [((a.x, a.y), next(iter(p.geo[0][1])))]
+            near = (sum(t[0][0] for t in targets) / len(targets), sum(t[0][1] for t in targets) / len(targets))
+            spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute)
+            if spot is None:
+                spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, radius=40)
+            if spot is None:
+                raise SystemExit(f"no room for {r} near {anchor}")
+            _c, x, y, rot = spot
+            p.x, p.y, p.rot = x, y, rot
+            if absolute:
+                self.commit(p, x, y, rot)
+            else:
+                local_boxes.append(p.box())
+            members.append(r)
+        if absolute:
+            return
+        # place the whole cluster on the board
+        self.drop_cluster(members)
+
+    def drop_cluster(self, members: list[str]) -> None:
+        boxes = [self.parts[r].box() for r in members]
+        bx0 = min(b[0] for b in boxes)
+        by0 = min(b[1] for b in boxes)
+        bx1 = max(b[2] for b in boxes)
+        by1 = max(b[3] for b in boxes)
+        mine = set(members)
+        links: list[tuple[float, float, float]] = []   # x, y, weight of placed parts connected
+        for r in members:
+            for net in self.nets_of(r) - GROUND:
+                for other in self.net_parts.get(net, ()):
+                    o = self.parts[other]
+                    if other not in mine and o.placed:
+                        links.append((o.x, o.y, 1.0 / max(1, len(self.net_parts[net]) - 1)))
+        hot = [self.parts[r] for r in self.plan.get("hot_parts", []) if self.parts[r].placed]
+        sensitive = any(r in self.plan.get("thermal_sensitive", []) for r in members)
+        best = None
+        step = 0.5
+        ys = [self.area[1] - by0 + i * step for i in range(int((self.area[3] - self.area[1] - (by1 - by0)) / step) + 1)]
+        xs = [self.area[0] - bx0 + i * step for i in range(int((self.area[2] - self.area[0] - (bx1 - bx0)) / step) + 1)]
+        cx_mid, cy_mid = (bx0 + bx1) / 2, (by0 + by1) / 2
+        for ox in xs:
+            for oy in ys:
+                moved = [(b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy) for b in boxes]
+                if any(overlaps(m, o, CLUSTER_GAP) for m in moved for o in self.obstacles):
+                    continue
+                cx, cy = cx_mid + ox, cy_mid + oy
+                cost = sum(w * math.hypot(cx - lx, cy - ly) for lx, ly, w in links)
+                if not links:  # first cluster: centre of the board
+                    cost = math.hypot(cx - (self.x0 + self.w / 2), cy - (self.y0 + self.h / 2))
+                if sensitive:
+                    cost += sum(400.0 / max(1.0, math.hypot(cx - h.x, cy - h.y)) for h in hot)
+                if best is None or cost < best[0]:
+                    best = (cost, ox, oy)
+        if best is None:
+            raise SystemExit("cluster does not fit: " + ", ".join(members) +
+                             f" ({bx1 - bx0:.1f} x {by1 - by0:.1f} mm); make the board larger")
+        _c, ox, oy = best
+        for r in members:
+            p = self.parts[r]
+            self.commit(p, p.x + ox, p.y + oy, p.rot)
+
+
+# ----------------------------------------------------------------------------- board setup
+
+def setup_board(board, plan: dict) -> None:
+    b, rules = plan["board"], plan["rules"]
+    board.SetCopperLayerCount(int(b.get("layers", 2)))
+    ds = board.GetDesignSettings()
+    ds.SetBoardThickness(MM(float(b.get("thickness", 1.6))))
+    ds.m_CopperEdgeClearance = MM(float(b.get("edge_clearance", 0.5)))
+    ds.m_TrackMinWidth = MM(rules["min_track"])
+    ds.m_MinClearance = MM(rules["min_clearance"])
+    ds.m_ViasMinSize = MM(rules["min_via"])
+    ds.m_MinThroughDrill = MM(rules["min_drill"])
+    ds.m_HoleClearance = MM(rules.get("hole_clearance", 0.25))
+    ns = ds.m_NetSettings
+    dflt = ns.GetDefaultNetclass()
+    dflt.SetClearance(MM(rules["clearance"]))
+    dflt.SetTrackWidth(MM(rules["track"]))
+    dflt.SetViaDiameter(MM(rules["via_diameter"]))
+    dflt.SetViaDrill(MM(rules["via_drill"]))
+    for name, cls in rules.get("classes", {}).items():
+        nc = pcbnew.NETCLASS(name)
+        nc.SetClearance(MM(cls.get("clearance", rules["clearance"])))
+        nc.SetTrackWidth(MM(cls["track"]))
+        nc.SetViaDiameter(MM(cls.get("via_diameter", rules["via_diameter"])))
+        nc.SetViaDrill(MM(cls.get("via_drill", rules["via_drill"])))
+        if "diff_gap" in cls:
+            nc.SetDiffPairWidth(MM(cls["track"]))
+            nc.SetDiffPairGap(MM(cls["diff_gap"]))
+        ns.SetNetclass(name, nc)
+        for net in cls["nets"]:
+            ns.SetNetclassPatternAssignment(net, name)
+
+
+def outline(board, plan: dict) -> None:
+    x0, y0 = 100.0, 100.0
+    w, h = float(plan["board"]["width"]), float(plan["board"]["height"])
+    pts = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
+    for a, b in zip(pts, pts[1:] + pts[:1]):
+        s = pcbnew.PCB_SHAPE(board, pcbnew.SHAPE_T_SEGMENT)
+        s.SetStart(pcbnew.VECTOR2I(MM(a[0]), MM(a[1])))
+        s.SetEnd(pcbnew.VECTOR2I(MM(b[0]), MM(b[1])))
+        s.SetLayer(pcbnew.Edge_Cuts)
+        s.SetWidth(MM(0.05))
+        board.Add(s)
+
+
+def add_zone(board, layer: int, net, plan: dict, priority: int = 0) -> None:
+    x0, y0 = 100.0, 100.0
+    w, h = float(plan["board"]["width"]), float(plan["board"]["height"])
+    z = pcbnew.ZONE(board)
+    z.SetLayer(layer)
+    z.SetNet(net)
+    z.SetAssignedPriority(priority)
+    z.SetLocalClearance(MM(plan["rules"].get("zone_clearance", 0.25)))
+    z.SetMinThickness(MM(plan["rules"].get("zone_min_width", 0.2)))
+    z.SetPadConnection(pcbnew.ZONE_CONNECTION_THERMAL)
+    z.SetThermalReliefGap(MM(0.3))
+    z.SetThermalReliefSpokeWidth(MM(0.3))
+    z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)
+    poly = z.Outline()
+    poly.NewOutline()
+    for x, y in [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]:
+        poly.Append(MM(x), MM(y))
+    board.Add(z)
+
+
+# ----------------------------------------------------------------------------- plane fan-out
+
+def _seg_point_dist(ax, ay, bx, by, px, py) -> float:
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / L2))
+    return math.hypot(ax + t * dx - px, ay + t * dy - py)
+
+
+def _box_point_dist(b, px, py) -> float:
+    dx = max(b[0] - px, 0.0, px - b[2])
+    dy = max(b[1] - py, 0.0, py - b[3])
+    return math.hypot(dx, dy)
+
+
+def _box_seg_dist(b, ax, ay, bx, by) -> float:
+    if _seg_point_dist(ax, ay, bx, by, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2) == 0:
+        return 0.0
+    n = max(2, int(math.hypot(bx - ax, by - ay) / 0.05))
+    return min(_box_point_dist(b, ax + (bx - ax) * i / n, ay + (by - ay) * i / n) for i in range(n + 1))
+
+
+def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
+    """Short track + via from every SMD pad on a plane net to its inner plane."""
+    rules = plan["rules"]
+    clr = rules["clearance"] + 0.02
+    sizes = [(rules["via_diameter"], rules["via_drill"]), (max(rules["min_via"], 0.45), max(rules["min_drill"], 0.2))]
+    x0, y0 = 100.0, 100.0
+    w, h = float(plan["board"]["width"]), float(plan["board"]["height"])
+    edge = float(plan["board"].get("edge_clearance", 0.5))
+    pads = []
+    for fp in board.GetFootprints():
+        if hasattr(fp, "BuildCourtyardCaches"):
+            fp.BuildCourtyardCaches()
+        for pad in fp.Pads():
+            bb = pad.GetBoundingBox()
+            pads.append((pad, fp, (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))))
+    courtyards = {}
+    for fp in board.GetFootprints():
+        cy = fp.GetCourtyard(pcbnew.F_CrtYd)
+        if cy.OutlineCount():
+            bb = cy.BBox()
+            courtyards[fp.GetReference()] = (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
+    all_areas = [z for z in list(board.Zones()) + [z for fp in board.GetFootprints() for z in fp.Zones()]
+                 if z.GetIsRuleArea()]
+    areas = {"t": [z for z in all_areas if z.GetDoNotAllowTracks()],
+             "v": [z for z in all_areas if z.GetDoNotAllowVias()]}
+
+    def in_rule_area(x: float, y: float, margin: float = 0.0, kind: str = "t") -> bool:
+        pt = pcbnew.VECTOR2I(MM(x), MM(y))
+        m2 = MM(margin) ** 2
+        return any(z.Outline().Contains(pt) or (m2 > 0 and z.Outline().SquaredDistance(pt) < m2)
+                   for z in areas[kind])
+
+    def seg_in_rule_area(ax, ay, bx, by, half_w: float = 0.0) -> bool:
+        n = max(2, int(math.hypot(bx - ax, by - ay) / 0.05))
+        return any(in_rule_area(ax + (bx - ax) * i / n, ay + (by - ay) * i / n, half_w + 0.02) for i in range(0, n + 1))
+
+    vias: list[tuple[float, float, float, str]] = []      # x, y, radius, net
+    made: list[dict] = []
+    joins: list[dict] = []
+    segs_n: list[tuple[float, float, float, float, float, str]] = []
+    segs: list[tuple[float, float, float, float, float]] = []   # ax, ay, bx, by, half width
+    done, failed = 0, []
+    # escape stubs: pads boxed in by their footprint's keepout get a short track straight out of it
+    stub_end: dict[int, tuple[float, float]] = {}
+    for fp in board.GetFootprints():
+        kos = [z for z in fp.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowTracks()]
+        for z in kos:
+            zb = _bbox_mm(z.Outline())
+            fcx, fcy = mm(fp.GetPosition().x), mm(fp.GetPosition().y)
+            for pad in fp.Pads():
+                pb = _bbox_mm(pad)
+                if not pad.GetNetname() or not overlaps(zb, pb, 0.0):
+                    continue
+                px, py = mm(pad.GetPosition().x), mm(pad.GetPosition().y)
+                dx, dy = px - fcx, py - fcy
+                if abs(dx) >= abs(dy):
+                    ux, uy = (1.0 if dx > 0 else -1.0), 0.0
+                else:
+                    ux, uy = 0.0, (1.0 if dy > 0 else -1.0)
+                tw = max(rules["min_track"], min(rules["track"], min(pb[2] - pb[0], pb[3] - pb[1]) * 0.8))
+                edge_dist = (zb[2] - px if ux > 0 else px - zb[0]) if ux else (zb[3] - py if uy > 0 else py - zb[1])
+                length = edge_dist + clr + tw / 2 + 0.05
+                ex, ey = px + ux * length, py + uy * length
+                t = pcbnew.PCB_TRACK(board)
+                t.SetStart(pcbnew.VECTOR2I(MM(px), MM(py)))
+                t.SetEnd(pcbnew.VECTOR2I(MM(ex), MM(ey)))
+                t.SetWidth(MM(tw))
+                t.SetLayer(pcbnew.F_Cu)
+                t.SetNet(nets[pad.GetNetname()])
+                t.SetLocked(True)
+                board.Add(t)
+                segs.append((px, py, ex, ey, tw / 2))
+                segs_n.append((px, py, ex, ey, tw / 2, pad.GetNetname()))
+                joins.append({"net": pad.GetNetname(), "a": [px, py], "b": [ex, ey], "w": tw})
+                stub_end[id(pad)] = (ex, ey)
+    for pad, fp, pb in pads:
+        net = pad.GetNetname()
+        if net not in plane_nets or pad.GetAttribute() not in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN):
+            continue
+        if not pad.IsOnLayer(pcbnew.F_Cu):
+            continue
+        # exposed pad with thermal vias: the footprint's own through-hole pads reach the plane
+        if any(o is not pad and ofp is fp and o.GetNetname() == net and o.GetAttribute() == pcbnew.PAD_ATTRIB_PTH
+               and _box_point_dist(pb, (ob[0] + ob[2]) / 2, (ob[1] + ob[3]) / 2) == 0 for o, ofp, ob in pads):
+            continue
+        px, py = mm(pad.GetPosition().x), mm(pad.GetPosition().y)
+        pw = min(pb[2] - pb[0], pb[3] - pb[1])
+        if id(pad) in stub_end:
+            px, py = stub_end[id(pad)]
+            pb = (px - 0.1, py - 0.1, px + 0.1, py + 0.1)
+        elif in_rule_area(px, py):   # start the track on the part of the pad outside the keepout
+            starts = sorted(((pb[0] + (pb[2] - pb[0]) * i / 10, pb[1] + (pb[3] - pb[1]) * j / 10)
+                             for i in range(11) for j in range(11)), key=lambda q: math.hypot(q[0] - px, q[1] - py))
+            inner = [q for q in starts if pad.HitTest(pcbnew.VECTOR2I(MM(q[0]), MM(q[1])), MM(-0.08))
+                     and not in_rule_area(q[0], q[1])]
+            if inner:
+                px, py = inner[0]
+        cls_w = rules["classes"].get("Power", {}).get("track", rules["track"])
+        tw = max(rules["min_track"], min(cls_w, pw * 0.9))
+        fcx, fcy = mm(fp.GetPosition().x), mm(fp.GetPosition().y)
+        out_dir = (px - fcx, py - fcy)
+        n = math.hypot(*out_dir) or 1.0
+        out_dir = (out_dir[0] / n, out_dir[1] / n)
+        best = None
+        for vd, vdr in sizes:
+            r = vd / 2
+            for ring in range(1, 21):
+                dist = 0.15 * ring + max(pb[2] - pb[0], pb[3] - pb[1]) / 2 + r
+                for k in range(24):
+                    ang = 2 * math.pi * k / 24
+                    vx, vy = px + dist * math.cos(ang), py + dist * math.sin(ang)
+                    if not (x0 + edge + r <= vx <= x0 + w - edge - r and y0 + edge + r <= vy <= y0 + h - edge - r):
+                        continue
+                    ok = True
+                    for other, ofp, ob in pads:
+                        same = other.GetNetname() == net and other.GetNetname() != ""
+                        need_v = r + (0.0 if same else clr)
+                        if other is not pad and _box_point_dist(ob, vx, vy) < max(need_v, r + 0.1 if same else need_v):
+                            ok = False
+                            break
+                        if not same and other is not pad and _box_seg_dist(ob, px, py, vx, vy) < tw / 2 + clr:
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                    if any(math.hypot(vx - ax, vy - ay) < r + ar + clr for ax, ay, ar, _n in vias):
+                        continue
+                    if any(_seg_point_dist(a, b, c, d, vx, vy) < r + hw + clr for a, b, c, d, hw in segs):
+                        continue
+                    if any(_seg_point_dist(px, py, vx, vy, ax, ay) < ar + tw / 2 + clr for ax, ay, ar, n_ in vias if n_ != net):
+                        continue
+                    if any(_box_point_dist(cb, vx, vy) < r for ref, cb in courtyards.items() if ref != fp.GetReference()):
+                        continue
+                    if seg_in_rule_area(px, py, vx, vy, tw / 2) or in_rule_area(vx, vy, r + 0.02, "v"):
+                        continue
+                    cost = dist - 0.3 * (math.cos(ang) * out_dir[0] + math.sin(ang) * out_dir[1])
+                    if best is None or cost < best[0]:
+                        best = (cost, vx, vy, vd, vdr)
+                if best is not None:
+                    break
+            if best is not None:
+                break
+        if best is None:
+            # no room for a via: join the nearest pad of the same net and footprint, if the path is clear
+            with_via = {m["pad"] for m in made}
+            mates = sorted(((math.hypot(mm(o.GetPosition().x) - px, mm(o.GetPosition().y) - py), o)
+                            for o, ofp, ob in pads if o is not pad and o.GetNetname() == net
+                            and o.GetAttribute() in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN, pcbnew.PAD_ATTRIB_PTH)),
+                           key=lambda t: (f"{t[1].GetParentFootprint().GetReference()}-{t[1].GetNumber()}" not in with_via
+                                          and t[1].GetAttribute() != pcbnew.PAD_ATTRIB_PTH, t[0]))
+            joined = False
+            targets_j = [(d_, (mm(o.GetPosition().x), mm(o.GetPosition().y)), o) for d_, o in mates[:6]]
+            targets_j += sorted(((math.hypot(ax - px, ay - py), (ax, ay), None) for ax, ay, ar, n_ in vias if n_ == net),
+                                key=lambda t: t[0])[:4]
+            targets_j.sort(key=lambda t: t[0])
+            for dist, (ox, oy), o in targets_j:
+                if dist > 3.0:
+                    continue
+                if all(_box_seg_dist(ob2, px, py, ox, oy) >= tw / 2 + clr
+                       for o2, ofp2, ob2 in pads if o2 is not pad and o2 is not o and o2.GetNetname() != net) \
+                        and not seg_in_rule_area(px, py, ox, oy, tw / 2) \
+                        and all(_seg_point_dist(px, py, ox, oy, ax, ay) >= ar + tw / 2 + clr
+                                for ax, ay, ar, n_ in vias if n_ != net) \
+                        and all(min(_seg_point_dist(px, py, ox, oy, a_, b_), _seg_point_dist(px, py, ox, oy, c_, d_),
+                                    _seg_point_dist(a_, b_, c_, d_, px, py), _seg_point_dist(a_, b_, c_, d_, ox, oy))
+                                >= hw + tw / 2 + clr for a_, b_, c_, d_, hw, n_ in segs_n if n_ != net):
+                    t = pcbnew.PCB_TRACK(board)
+                    t.SetStart(pcbnew.VECTOR2I(MM(px), MM(py)))
+                    t.SetEnd(pcbnew.VECTOR2I(MM(ox), MM(oy)))
+                    t.SetWidth(MM(tw))
+                    t.SetLayer(pcbnew.F_Cu)
+                    t.SetNet(nets[net])
+                    t.SetLocked(True)
+                    board.Add(t)
+                    segs.append((px, py, ox, oy, tw / 2))
+                    segs_n.append((px, py, ox, oy, tw / 2, net))
+                    joins.append({"net": net, "a": [px, py], "b": [ox, oy], "w": tw})
+                    joined = True
+                    break
+            if not joined:
+                failed.append((net, f"{fp.GetReference()}-{pad.GetNumber()}", px, py))
+            continue
+        _c, vx, vy, vd, vdr = best
+        t = pcbnew.PCB_TRACK(board)
+        t.SetStart(pcbnew.VECTOR2I(MM(px), MM(py)))
+        t.SetEnd(pcbnew.VECTOR2I(MM(vx), MM(vy)))
+        t.SetWidth(MM(tw))
+        t.SetLayer(pcbnew.F_Cu)
+        t.SetNet(nets[net])
+        t.SetLocked(True)
+        board.Add(t)
+        v = pcbnew.PCB_VIA(board)
+        v.SetPosition(pcbnew.VECTOR2I(MM(vx), MM(vy)))
+        v.SetWidth(MM(vd))
+        v.SetDrill(MM(vdr))
+        v.SetNet(nets[net])
+        v.SetLocked(True)
+        board.Add(v)
+        vias.append((vx, vy, vd / 2, net))
+        segs.append((px, py, vx, vy, tw / 2))
+        segs_n.append((px, py, vx, vy, tw / 2, net))
+        made.append({"net": net, "a": [px, py], "b": [vx, vy], "w": tw, "via": [vd, vdr],
+                     "pad": f"{fp.GetReference()}-{pad.GetNumber()}"})
+        done += 1
+    if plan.get("fanout_file"):
+        with open(plan["fanout_file"], "w", encoding="utf-8") as fh:
+            json.dump(made + joins, fh)
+    # pads without a via: the router connects each to the nearest fanned-out pad of its net
+    pairs = []
+    for net, pin, px, py in failed:
+        cands = [m for m in made if m["net"] == net]
+        if cands:
+            near = min(cands, key=lambda m: math.hypot(m["a"][0] - px, m["a"][1] - py))
+            pairs.append([net, pin, near["pad"]])
+    return {"fanout_vias": done, "fanout_failed": [f[1] for f in failed], "route_pairs": pairs}
+
+
+def edge_frame(board, plan: dict) -> None:
+    """Rule areas along the board edge: no tracks or vias within the copper-to-edge clearance."""
+    x0, y0 = 100.0, 100.0
+    w, h = float(plan["board"]["width"]), float(plan["board"]["height"])
+    e = float(plan["board"].get("edge_clearance", 0.5))
+    for rx0, ry0, rx1, ry1 in [(x0, y0, x0 + w, y0 + e), (x0, y0 + h - e, x0 + w, y0 + h),
+                               (x0, y0, x0 + e, y0 + h), (x0 + w - e, y0, x0 + w, y0 + h)]:
+        z = pcbnew.ZONE(board)
+        z.SetIsRuleArea(True)
+        z.SetDoNotAllowTracks(True)
+        z.SetDoNotAllowVias(True)
+        z.SetDoNotAllowPads(False)
+        z.SetDoNotAllowZoneFills(False)
+        z.SetDoNotAllowFootprints(False)
+        z.SetLayerSet(pcbnew.LSET.AllCuMask())
+        z.SetZoneName("edge clearance")
+        poly = z.Outline()
+        poly.NewOutline()
+        for x, y in [(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)]:
+            poly.Append(MM(x), MM(y))
+        board.Add(z)
+
+
+def trim_keepouts_for_router(board, clearance: float) -> None:
+    """Footprint keepouts that overlap the footprint's own pads (e.g. 'no copper under the
+    sensor') are shrunk clear of the pads for the router; the board file keeps the original,
+    and track ends inside it are trimmed back to the pad edge after routing."""
+    for fp in board.GetFootprints():
+        pads = [_bbox_mm(p) for p in fp.Pads()]
+        for z in fp.Zones():
+            if not z.GetIsRuleArea():
+                continue
+            r = _bbox_mm(z.Outline())
+            hit = [p for p in pads if overlaps(r, p, 0.0)]
+            if not hit:
+                continue
+            if z.GetDoNotAllowTracks():   # pads inside are reached through escape stubs: block the body
+                poly = z.Outline()
+                poly.RemoveAllContours()
+                poly.NewOutline()
+                for x, y in [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])]:
+                    poly.Append(MM(x), MM(y))
+                continue
+            g = clearance + 0.05
+            cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+            xs = (max([r[0]] + [p[2] + g for p in hit if (p[0] + p[2]) / 2 < cx]),
+                  min([r[2]] + [p[0] - g for p in hit if (p[0] + p[2]) / 2 >= cx]))
+            ys = (max([r[1]] + [p[3] + g for p in hit if (p[1] + p[3]) / 2 < cy]),
+                  min([r[3]] + [p[1] - g for p in hit if (p[1] + p[3]) / 2 >= cy]))
+            a = (xs[0], r[1], xs[1], r[3])
+            b = (r[0], ys[0], r[2], ys[1])
+            area = lambda q: max(0.0, q[2] - q[0]) * max(0.0, q[3] - q[1])
+            best = a if area(a) >= area(b) else b
+            if area(best) <= 0 or any(overlaps(best, p, 0.0) for p in pads):
+                best = None
+            if best is None:  # nothing left: a tiny placeholder far inside the body
+                best = (cx - 0.01, cy - 0.01, cx + 0.01, cy + 0.01)
+            poly = z.Outline()            # edited in place: the zone owns its outline
+            poly.RemoveAllContours()
+            poly.NewOutline()
+            for x, y in [(best[0], best[1]), (best[2], best[1]), (best[2], best[3]), (best[0], best[3])]:
+                poly.Append(MM(x), MM(y))
+
+
+def trim_track_ends(board) -> int:
+    """Shorten track ends that reach into a keepout to the part of their pad outside it."""
+    areas = [z for fp in board.GetFootprints() for z in fp.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowTracks()]
+    pads = [p for fp in board.GetFootprints() for p in fp.Pads()]
+    fixed = 0
+    for t in board.GetTracks():
+        if isinstance(t, pcbnew.PCB_VIA):
+            continue
+        for end_is_start in (True, False):
+            e = t.GetStart() if end_is_start else t.GetEnd()
+            o = t.GetEnd() if end_is_start else t.GetStart()
+            zs = [z for z in areas if z.IsOnLayer(t.GetLayer()) and z.Outline().Contains(e)]
+            if not zs:
+                continue
+            pad = next((p for p in pads if p.GetNetCode() == t.GetNetCode() and p.HitTest(e)), None)
+            if pad is None:
+                continue
+            half = t.GetWidth() // 2 + MM(0.01)
+            for i in range(1, 201):
+                q = pcbnew.VECTOR2I(int(e.x + (o.x - e.x) * i / 200), int(e.y + (o.y - e.y) * i / 200))
+                if all(not z.Outline().Contains(q) and z.Outline().SquaredDistance(q) >= half * half for z in zs):
+                    if pad.HitTest(q):
+                        t.SetStart(q) if end_is_start else t.SetEnd(q)
+                        fixed += 1
+                    break
+    return fixed
+
+
+def place(plan: dict) -> None:
+    if os.path.exists(plan["pcb"]):
+        os.remove(plan["pcb"])
+    board = pcbnew.NewBoard(plan["pcb"])   # attached to the project: rules are saved in .kicad_pro
+    setup_board(board, plan)
+    nets: dict[str, object] = {}
+    for name in plan["nets"]:
+        ni = pcbnew.NETINFO_ITEM(board, name)
+        board.Add(ni)
+        nets[name] = ni
+    pad_net: dict[tuple[str, str], str] = {}
+    for name, members in plan["nets"].items():
+        for ref, num in members:
+            pad_net[(ref, num)] = name
+    libs = plan.get("libraries", {})
+    parts: dict[str, Part] = {}
+    for item in plan["parts"]:
+        fp = load_fp(item["footprint"], libs)
+        fp.SetReference(item["ref"])
+        fp.SetValue(item["value"])
+        for key, val in item.get("fields", {}).items():
+            fp.SetField(key, val)
+            f = fp.GetField(key)
+            if f is not None:
+                f.SetVisible(False)
+                f.SetLayer(pcbnew.F_Fab)
+        if "Datasheet" in [f.GetName() for f in fp.GetFields()]:
+            fp.SetField("Datasheet", item.get("datasheet", "~"))
+        fp.SetExcludedFromBOM(not item.get("in_bom", True))
+        parts[item["ref"]] = Part(item["ref"], fp, item["block"])
+    pl = Placer(plan, parts, pad_net)
+    holes = [r for r in parts if r.startswith("H") and "MountingHole" in str(parts[r].fp.GetFPID().GetLibItemName())]
+    if holes:
+        pl.place_holes(holes, float(plan["board"].get("hole_inset", 3.5)))
+    for i, ref in enumerate(plan.get("edge_parts", [])):
+        pl.place_edge(ref, plan.get("edge_side", {}).get(ref, "top"), 0.5)
+    blocks: dict[str, list[str]] = {}
+    for ref, p in parts.items():
+        if ref not in holes:
+            blocks.setdefault(p.block, []).append(ref)
+    order = [b for b in blocks if any(parts[r].placed for r in blocks[b])]
+    pending = [b for b in blocks if b not in order]
+    for b in order:
+        pl.cluster(blocks[b])
+    while pending:  # next: the block with most connections to what is placed
+        def score(b):
+            n = 0
+            for r in blocks[b]:
+                for net in pl.nets_of(r) - GROUND:
+                    n += sum(1 for o in pl.net_parts.get(net, ()) if parts[o].placed)
+            return -n
+        pending.sort(key=score)
+        b = pending.pop(0)
+        pl.cluster(blocks[b])
+    for ref, p in parts.items():
+        p.fp.SetPosition(pcbnew.VECTOR2I(MM(p.x), MM(p.y)))
+        p.fp.SetOrientationDegrees(p.rot)
+        board.Add(p.fp)
+        for pad in p.fp.Pads():
+            net = pad_net.get((ref, pad.GetNumber()))
+            if net:
+                pad.SetNet(nets[net])
+    outline(board, plan)
+    edge_frame(board, plan)
+    for layer_name, net in plan.get("planes", {}).items():
+        layer = board.GetLayerID(layer_name)
+        if layer_name not in ("F.Cu", "B.Cu"):
+            board.SetLayerType(layer, pcbnew.LT_POWER)
+        add_zone(board, layer, nets[net], plan, priority=0)
+    fan = fanout(board, plan, nets, set(plan.get("planes", {}).values()) - {None}) if any(
+        k not in ("F.Cu", "B.Cu") for k in plan.get("planes", {})) else {}
+    out = plan["pcb"]
+    board.BuildConnectivity()
+    pcbnew.SaveBoard(out, board)
+    if plan.get("dsn"):
+        trim_keepouts_for_router(board, plan["rules"]["clearance"])   # in memory only, after saving
+        ok = pcbnew.ExportSpecctraDSN(board, plan["dsn"])
+        if not ok:
+            raise SystemExit("DSN export failed")
+    summary = {r: {"x": round(p.x - 100, 3), "y": round(p.y - 100, 3), "rot": p.rot} for r, p in parts.items()}
+    print(json.dumps({"placed": summary, **fan}))
+
+
+def reapply_fanout(board, plan: dict) -> None:
+    path = plan.get("fanout_file")
+    if not path or not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        items = json.load(fh)
+    plane_nets = {it["net"] for it in items}
+    have = set()
+    for t in board.GetTracks():
+        if isinstance(t, pcbnew.PCB_VIA):
+            have.add(("v", t.GetPosition().x, t.GetPosition().y))
+        else:
+            have.add(("t", min((t.GetStart().x, t.GetStart().y), (t.GetEnd().x, t.GetEnd().y)),
+                      max((t.GetStart().x, t.GetStart().y), (t.GetEnd().x, t.GetEnd().y))))
+    nets = {n: board.FindNet(n) for n in plane_nets}
+    for it in items:
+        a = (MM(it["a"][0]), MM(it["a"][1]))
+        b = (MM(it["b"][0]), MM(it["b"][1]))
+        if ("t", min(a, b), max(a, b)) in have and ("via" not in it or ("v", b[0], b[1]) in have):
+            continue   # the router kept it
+        t = pcbnew.PCB_TRACK(board)
+        t.SetStart(pcbnew.VECTOR2I(MM(it["a"][0]), MM(it["a"][1])))
+        t.SetEnd(pcbnew.VECTOR2I(MM(it["b"][0]), MM(it["b"][1])))
+        t.SetWidth(MM(it["w"]))
+        t.SetLayer(pcbnew.F_Cu)
+        t.SetNet(nets[it["net"]])
+        t.SetLocked(True)
+        board.Add(t)
+        if "via" in it and ("v", b[0], b[1]) not in have:
+            v = pcbnew.PCB_VIA(board)
+            v.SetPosition(pcbnew.VECTOR2I(MM(it["b"][0]), MM(it["b"][1])))
+            v.SetWidth(MM(it["via"][0]))
+            v.SetDrill(MM(it["via"][1]))
+            v.SetNet(nets[it["net"]])
+            v.SetLocked(True)
+            board.Add(v)
+
+
+def _bbox_mm(item):
+    bb = item.BBox() if isinstance(item, pcbnew.SHAPE_POLY_SET) else item.GetBoundingBox()
+    return (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
+
+
+def tidy_silk(board, plan: dict) -> None:
+    """Reference designators: small, placed next to their part where they touch no pad,
+    no other text and no other silkscreen; hidden (kept on the Fab layer) if no spot is free."""
+    size = MM(plan["rules"].get("silk_text", 0.8))
+    thick = MM(plan["rules"].get("silk_line", 0.12))
+    gap = 0.15
+    pads = [_bbox_mm(p) for fp in board.GetFootprints() for p in fp.Pads()]
+    silk = []
+    for fp in board.GetFootprints():
+        for g in fp.GraphicalItems():
+            if g.GetLayer() == pcbnew.F_SilkS and not isinstance(g, pcbnew.PCB_TEXT):
+                silk.append(_bbox_mm(g))
+    edge = board.GetBoardEdgesBoundingBox()
+    ex0, ey0, ex1, ey1 = mm(edge.GetLeft()) + 0.3, mm(edge.GetTop()) + 0.3, mm(edge.GetRight()) - 0.3, mm(edge.GetBottom()) - 0.3
+    holes = [_bbox_mm(fp) for fp in board.GetFootprints() if "MountingHole" in str(fp.GetFPID().GetLibItemName())]
+    texts: list[tuple[float, float, float, float]] = []
+    hidden = []
+    for fp in sorted(board.GetFootprints(), key=lambda f: -len(f.Pads())):
+        fp.Value().SetVisible(False)
+        ref = fp.Reference()
+        ref.SetTextSize(pcbnew.VECTOR2I(size, size))
+        ref.SetTextThickness(thick)
+        if "MountingHole" in str(fp.GetFPID().GetLibItemName()):
+            ref.SetVisible(False)
+            continue
+        cy = fp.GetCourtyard(pcbnew.F_CrtYd)
+        cbb = cy.BBox() if cy.OutlineCount() else fp.GetBoundingBox(False)
+        x0, y0, x1, y1 = mm(cbb.GetLeft()), mm(cbb.GetTop()), mm(cbb.GetRight()), mm(cbb.GetBottom())
+        cx, cyy = (x0 + x1) / 2, (y0 + y1) / 2
+        th = mm(size)
+        tw = 0.75 * th * len(ref.GetText()) + 0.2
+        cands = [(cx, y0 - th / 2 - 0.1, 0), (cx, y1 + th / 2 + 0.1, 0),
+                 (x0 - tw / 2 - 0.1, cyy, 0), (x1 + tw / 2 + 0.1, cyy, 0),
+                 (x0 - th / 2 - 0.1, cyy, 90), (x1 + th / 2 + 0.1, cyy, 90)]
+        placed = False
+        for tx, ty, ang in cands:
+            w_, h_ = (tw, th) if ang == 0 else (th, tw)
+            box = (tx - w_ / 2, ty - h_ / 2, tx + w_ / 2, ty + h_ / 2)
+            if box[0] < ex0 or box[1] < ey0 or box[2] > ex1 or box[3] > ey1:
+                continue
+            if any(overlaps(box, o, gap) for o in pads + silk + texts + holes):
+                continue
+            ref.SetTextAngleDegrees(ang)
+            ref.SetPosition(pcbnew.VECTOR2I(MM(tx), MM(ty)))
+            ref.SetHorizJustify(pcbnew.GR_TEXT_H_ALIGN_CENTER)
+            ref.SetVertJustify(pcbnew.GR_TEXT_V_ALIGN_CENTER)
+            texts.append(box)
+            placed = True
+            break
+        if not placed:
+            ref.SetVisible(False)
+            hidden.append(fp.GetReference())
+    return hidden
+
+
+def do_import(plan: dict) -> None:
+    board = pcbnew.LoadBoard(plan["pcb"])
+    if plan.get("ses") and os.path.exists(plan["ses"]):
+        ok = pcbnew.ImportSpecctraSES(board, plan["ses"])
+        if not ok:
+            raise SystemExit("SES import failed")
+    reapply_fanout(board, plan)
+    trimmed = trim_track_ends(board)
+    hidden = tidy_silk(board, plan)
+    filler = pcbnew.ZONE_FILLER(board)
+    filler.Fill(board.Zones())
+    board.BuildConnectivity()
+    pcbnew.SaveBoard(plan["pcb"], board)
+    tracks = [t for t in board.GetTracks()]
+    vias = [t for t in tracks if isinstance(t, pcbnew.PCB_VIA)]
+    length = sum(mm(t.GetLength()) for t in tracks if not isinstance(t, pcbnew.PCB_VIA))
+    per_net: dict[str, float] = {}
+    for t in tracks:
+        if not isinstance(t, pcbnew.PCB_VIA):
+            per_net[t.GetNetname()] = per_net.get(t.GetNetname(), 0.0) + mm(t.GetLength())
+    print(json.dumps({"tracks": len(tracks) - len(vias), "vias": len(vias), "length_mm": round(length, 1),
+                      "hidden_refs": hidden, "trimmed_ends": trimmed,
+                      "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
+
+
+if __name__ == "__main__":
+    stage, path = sys.argv[1], sys.argv[2]
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    {"place": place, "import": do_import}[stage](data)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)

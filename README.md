@@ -24,7 +24,7 @@ generator, CadQuery and `kicad-cli` turn into geometry and check.
 | 1g | One command: datasheet PDF -> footprint + symbol + STEP, user confirms the numbers | **working** (rule-based extraction; accuracy below) |
 | 2a | Spec (YAML) -> schematic: KiCad parts, support circuits with computed values, MCU pins from the symbol's alternate functions; checked with ERC + netlist | **working** (example board: 31 parts, ERC 0 errors / 0 warnings, KiCad netlist = intended netlist) |
 | 2b | Model B: free-text request -> spec, and recipes for parts without one | planned |
-| 3 | Placement + routing (Freerouting + rules), checked with `kicad-cli pcb drc` | planned |
+| 3 | Spec -> placed, routed board: rule-based placement, plane fan-out, Freerouting, KiCad DRC + schematic parity, fab outputs | **working** (example: 4 layers, 50 x 40 mm, DRC 0 errors, 0 unconnected, parity 0) |
 
 ## Minimum configuration
 
@@ -36,7 +36,7 @@ Training runs in the cloud (Kaggle / Colab free GPUs). Everything else runs on a
 | RAM | 8 GB (1.5–3B model) | 16 GB (7B model, 4-bit) |
 | GPU | none (CPU inference; Intel Iris Xe optional via OpenVINO) | same |
 | Disk | 20 GB free | 50 GB |
-| Software | Python 3.10+, git, KiCad 9 or 10, Java 17 (Freerouting) | |
+| Software | Python 3.10+, git, KiCad 9 or 10, Java 17+ (Freerouting 1.9, downloaded on first use) | |
 
 ## Repository layout
 
@@ -45,7 +45,7 @@ data_pipeline/   scripts that fetch sources and build datasets
 rag/             local knowledge index: ingest + search (python -m rag)
 knowledge/       YOUR reference documents (git-ignored; see knowledge/README.md)
 designs/         per-board inputs: spec.yaml, datasheets, mechanical (example/ tracked)
-pcbai/           the tools: footprint, symbol and STEP generation, page finder, checks
+pcbai/           the tools: footprint, symbol, STEP, schematic, PCB placement + routing, checks
 training/        Kaggle/Colab fine-tuning notebooks (phase 1c)
 inference/       local model serving + ERC/DRC check loop
 tests/           unit tests (python -m unittest -v)
@@ -145,6 +145,51 @@ power/reset, STM32G0 specifics), I2C devices, SWD (Tag-Connect or 10-pin). Other
 power pins connected, a warning, and `connections:` in the spec for the rest. The schematic is
 drawn net-label style: block frames per function, short stubs with labels or power symbols.
 
+### Design spec -> routed PCB
+
+```bash
+python -m pcbai pcb designs/example/spec.yaml            # about 1 minute on an i5
+```
+
+```
+check: ERC 0 errors, 0 warnings; netlist matches the design
+placing and routing usb_sensor_node (4 layers, 50 x 40 mm) ...
+routing: 209 tracks, 50 vias (44 plane fan-out), 309.9 mm of track
+DRC violations: 0 errors, 0 warnings
+DRC unconnected: 0 errors, 0 warnings
+DRC parity: 0 errors, 0 warnings
+DRC footprint_internal: 0 errors, 4 warnings warning:hole_clearance
+outputs: 20 files in build/designs/usb_sensor_node (fab/ holds gerbers, drill, BOM, positions)
+```
+
+The schematic is made and checked first (as above); then, in KiCad's own Python (`pcbnew`):
+
+- **board**: outline from `size_mm`, stack-up from `layers`, design rules and net classes from
+  `fab:` (JLCPCB 2/4-layer or generic); Power class (0.5 mm) for rails, switch nodes and GND, a
+  USB class for the data pair; on 4 layers In1 = GND plane, In2 = main rail plane;
+- **placement**: mounting holes in the corners, `connectors_on_edge` flush with the edge (rotated
+  by the footprint's "PCB Edge" marker), then one cluster per block: the part with most pins in
+  the middle, its passives at the pins they connect to (decoupling caps between the supply pin and
+  the nearest ground pin), clusters placed by connection length, sensors kept away from regulators;
+- **plane fan-out**: every SMD pad on a plane net gets a short track and via; pads inside a
+  footprint keep-out (e.g. the SHT4x) first get an escape stub; where no via fits, a short hop to
+  the nearest same-net pad or via;
+- **routing**: Freerouting 1.9 on the rest (the plane nets are taken out of its net list),
+  then the session is imported, the fan-out re-applied, planes filled, reference designators
+  placed where they do not touch pads, silkscreen or holes;
+- **checks**: `kicad-cli pcb drc` with schematic parity. Violations between two pads of the same
+  library footprint (the manufacturer's land pattern, like the USB4105's shell pads next to its
+  locating holes) are reported separately as warnings, anything else counts;
+- **outputs**: gerbers for the board's layers, drill + map, pick-and-place CSV, BOM (grouped by
+  value/footprint/MPN), STEP of the assembled board, top/bottom renders, schematic PDF.
+
+Freerouting runs locally with its analytics switched off (`-da`) and Java's network blocked, so the
+design does not leave the machine. `--passes N` sets its pass limit, `--no-outputs` stops after DRC.
+
+What it does not do yet: length matching (USB full speed tolerates the few mm it gets), impedance
+control beyond the class widths, copper pours on the outer layers, or any placement judgement the
+spec does not state. Treat the board as a starting point to review in KiCad, not a release.
+
 ### Individual tools
 
 ```bash
@@ -239,6 +284,8 @@ Nothing under `data/` is committed. The scripts rebuild it.
   CC-BY-SA-4.0 with the KiCad library exception; `symbol_pins.jsonl` keeps that licence.
 - **Datasheets** are the manufacturers' copyright. They are downloaded for local
   processing only and are never redistributed.
+- **Freerouting** (GPL-3.0) is downloaded into `tools/` or `~/.cache/pcbai/` and run as a
+  separate program; it is not part of this repository.
 - Trained model weights will be published separately (Git LFS or Hugging Face Hub)
   once the licensing of the training data has been reviewed.
 

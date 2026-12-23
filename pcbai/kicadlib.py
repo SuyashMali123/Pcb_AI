@@ -70,6 +70,16 @@ def footprint_path(fp_id: str) -> Path:
     return idx[fp_id]
 
 
+def footprint_attrs(fp_id: str) -> set[str]:
+    """Attributes of an installed footprint: smd, through_hole, exclude_from_bom, board_only, ..."""
+    try:
+        text = footprint_path(fp_id).read_text(encoding="utf-8")
+    except (KeyError, OSError):
+        return set()
+    m = re.search(r"\(attr ([^)]*)\)", text)
+    return set(m.group(1).split()) if m else set()
+
+
 TOP_SYMBOL = re.compile(r'^\t\(symbol "([^"]+)"', re.M)
 
 
