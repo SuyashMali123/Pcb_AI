@@ -22,7 +22,8 @@ generator, CadQuery and `kicad-cli` turn into geometry and check.
 | 1e | Symbol: pin table -> `.kicad_sym` (KLC layout, pin/pad cross-check) | **working** (2,457 KiCad stock pinouts rebuilt, all load in KiCad) |
 | 1f | 3D model: same parameters -> `.step` via KiCad's CadQuery scripts, checked against the courtyard | **working** (645/648 dataset packages pass; the 3 failures are errors in the upstream data) |
 | 1g | One command: datasheet PDF -> footprint + symbol + STEP, user confirms the numbers | **working** (rule-based extraction; accuracy below) |
-| 2 | Model B: text spec -> netlist (SKiDL), checked with `kicad-cli sch erc` | planned |
+| 2a | Spec (YAML) -> schematic: KiCad parts, support circuits with computed values, MCU pins from the symbol's alternate functions; checked with ERC + netlist | **working** (example board: 31 parts, ERC 0 errors / 0 warnings, KiCad netlist = intended netlist) |
+| 2b | Model B: free-text request -> spec, and recipes for parts without one | planned |
 | 3 | Placement + routing (Freerouting + rules), checked with `kicad-cli pcb drc` | planned |
 
 ## Minimum configuration
@@ -110,6 +111,39 @@ wins. Values not found stay at the template's value and are listed in the notes.
 | Pin tables, 71 datasheets vs KiCad symbols | 46% of pin names right, 83% of extracted names right; 22/71 parts >=80% right |
 
 The review step is not optional decoration: about one value in four needs a correction.
+
+### Design spec -> schematic
+
+```bash
+python -m pcbai schematic designs/example/spec.yaml      # -> build/designs/usb_sensor_node/
+```
+
+```
+wrote build/designs/usb_sensor_node/usb_sensor_node.kicad_sch  (31 parts, 17 nets)
+check: ERC 0 errors, 0 warnings; netlist matches the design
+```
+
+The spec lists the main parts by part number and role, the rails and the interfaces
+(see `designs/example/spec.yaml`). From that:
+
+- symbols come from KiCad's installed libraries by part number (`STM32G0B1CBT6` finds
+  `STM32G0B1CBTx`), footprints from the symbol or by part number (`USB4105` finds GCT's
+  footprint); parts KiCad lacks are made first with `python -m pcbai part`, then named in the spec
+  with `symbol: pcbai:<name>` (`designs/<name>/pcbai_lib/pcbai.kicad_sym` is picked up automatically);
+- each role is expanded with its support circuit, values computed and written on the sheet:
+  buck feedback divider to E96 (`Vout = 0.8 V x (1 + 316k/100k) = 3.328 V, +0.8%`), USB-C Rd 5.1k
+  per CC pin, shield RC, ESD array, one 100n per supply pin plus bulk, VREF+ 100n + 1u, NRST filter,
+  I2C pull-ups from the spec, passive sizes from `passive_size` (larger for bulk capacitors);
+- MCU pins for I2C, USB and SWD are chosen from the alternate functions in KiCad's symbol, shown on
+  the pins (`I2C1_SCL`, `USB_DP (PA12)`), unused pins get no-connect flags;
+- every pin must end on a net or a no-connect flag, otherwise nothing is written;
+- the result is checked by KiCad: ERC must have no errors, and the netlist KiCad exports must equal
+  the intended one pin for pin.
+
+Recipes exist for: USB-C sink receptacle, TPS6213x buck, LDOs with VIN/VOUT/EN pins, MCUs (generic
+power/reset, STM32G0 specifics), I2C devices, SWD (Tag-Connect or 10-pin). Other parts get their
+power pins connected, a warning, and `connections:` in the spec for the rest. The schematic is
+drawn net-label style: block frames per function, short stubs with labels or power symbols.
 
 ### Individual tools
 

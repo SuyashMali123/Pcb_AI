@@ -1,0 +1,583 @@
+"""Design spec (YAML) -> circuit -> KiCad schematic, checked with ERC and netlist.
+
+The spec names the main parts and their roles (MCU, buck, USB-C, I2C sensor, ...),
+the rails and the interfaces. This module turns that into a complete circuit:
+
+  * every part is looked up in KiCad's libraries (symbol by part number, footprint by
+    the symbol's default or by the part number), or in the project's pcbai library made
+    by `python -m pcbai part`;
+  * each role is expanded with its standard support circuit (decoupling, pull-ups,
+    feedback dividers, CC resistors, ESD, reset); values are computed, not guessed, and
+    the calculation is written on the sheet;
+  * MCU pins for I2C/USB/SWD/SPI/UART are assigned from the alternate functions in the
+    KiCad symbol, so no pin map is typed by hand;
+  * every pin ends up on a net or behind a no-connect flag, otherwise it is an error.
+
+Support circuits are written as recipes (functions) per part family. A part without a
+recipe gets the generic treatment (power pins to rails with 100 nF each, named signal
+pins to interface nets) and a warning; the trained model is meant to write recipes for
+new parts from their datasheets later.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from pcbai.kicadlib import find_footprint, find_symbol
+from pcbai.schematic import Circuit, SchematicError, SymbolLibrary
+from pcbai.sexpr import find, find_all, walk
+
+E96 = [1.00, 1.02, 1.05, 1.07, 1.10, 1.13, 1.15, 1.18, 1.21, 1.24, 1.27, 1.30, 1.33, 1.37, 1.40, 1.43, 1.47,
+       1.50, 1.54, 1.58, 1.62, 1.65, 1.69, 1.74, 1.78, 1.82, 1.87, 1.91, 1.96, 2.00, 2.05, 2.10, 2.15, 2.21,
+       2.26, 2.32, 2.37, 2.43, 2.49, 2.55, 2.61, 2.67, 2.74, 2.80, 2.87, 2.94, 3.01, 3.09, 3.16, 3.24, 3.32,
+       3.40, 3.48, 3.57, 3.65, 3.74, 3.83, 3.92, 4.02, 4.12, 4.22, 4.32, 4.42, 4.53, 4.64, 4.75, 4.87, 4.99,
+       5.11, 5.23, 5.36, 5.49, 5.62, 5.76, 5.90, 6.04, 6.19, 6.34, 6.49, 6.65, 6.81, 6.98, 7.15, 7.32, 7.50,
+       7.68, 7.87, 8.06, 8.25, 8.45, 8.66, 8.87, 9.09, 9.31, 9.53, 9.76]
+METRIC = {"0201": "0603Metric", "0402": "1005Metric", "0603": "1608Metric", "0805": "2012Metric",
+          "1206": "3216Metric", "1210": "3225Metric"}
+SIZE_ORDER = ["0201", "0402", "0603", "0805", "1206", "1210"]
+GROUND_PIN = re.compile(r"^(GND|VSS|AGND|PGND|DGND|EP|PAD|VSSA)\d*$", re.I)
+SUPPLY_PIN = re.compile(r"^(VDD|VCC|VBAT|VDDA|VDDIO|VREF\+|AVDD|DVDD|VIO|V\+)\w*$", re.I)
+
+
+class DesignError(RuntimeError):
+    pass
+
+
+# ------------------------------------------------------------------------ values
+
+def e96(value: float) -> float:
+    exp = math.floor(math.log10(value))
+    mant = value / 10 ** exp
+    best = min(E96 + [10.0], key=lambda m: abs(math.log(m / mant)))
+    return round(best * 10 ** exp, 12)
+
+
+def fmt(value: float, unit: str) -> str:
+    """KiCad-style value: 4.7u, 100n, 316k, 5.1k, 1M (unit letter dropped for R and C)."""
+    for factor, prefix in ((1e6, "M"), (1e3, "k"), (1, ""), (1e-3, "m"), (1e-6, "u"), (1e-9, "n"), (1e-12, "p")):
+        if value >= factor * 0.999:
+            num = value / factor
+            text = f"{num:.3g}"
+            if unit == "R" and prefix == "":
+                return text
+            return text + prefix + ("H" if unit == "H" else "")
+    return f"{value:g}"
+
+
+def parse_value(text: str) -> float:
+    m = re.fullmatch(r"\s*([\d.]+)\s*([pnumkM]?)\w*\s*", str(text))
+    if not m:
+        raise DesignError(f"cannot read value {text!r}")
+    return float(m.group(1)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6, "": 1}[m.group(2)]
+
+
+# ------------------------------------------------------------------------ context
+
+@dataclass
+class Design:
+    spec: dict
+    circ: Circuit
+    passive: str = "0402"
+    rails: dict[str, float] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    mcu: str | None = None
+    used_pins: set[str] = field(default_factory=set)
+    interfaces: dict[str, dict] = field(default_factory=dict)
+    block_notes: dict[str, list[str]] = field(default_factory=dict)
+
+    # passives -----------------------------------------------------------
+    def size_for(self, kind: str, value: float) -> str:
+        size = self.passive
+        if kind == "C":
+            if value > 1.01e-6:
+                size = max(size, "0603", key=SIZE_ORDER.index)
+            if value > 4.8e-6:
+                size = max(size, "0805", key=SIZE_ORDER.index)
+        return size
+
+    def R(self, value: float, block: str, net_a: str, net_b: str, tol: str = "1%") -> str:
+        ref = self.circ.add("R", "Device:R", fmt(value, "R"),
+                            f"Resistor_SMD:R_{self.size_for('R', value)}_{METRIC[self.size_for('R', value)]}",
+                            block, Tolerance=tol)
+        self._wire2(ref, net_a, net_b)
+        return ref
+
+    def C(self, value: float, block: str, net_a: str, net_b: str, voltage: float | None = None) -> str:
+        size = self.size_for("C", value)
+        fields = {"Voltage": f"{voltage:g}V"} if voltage else {}
+        if value >= 1e-6:
+            fields["Dielectric"] = "X5R"
+        elif value >= 1e-9:
+            fields["Dielectric"] = "X7R"
+        else:
+            fields["Dielectric"] = "C0G"
+        ref = self.circ.add("C", "Device:C", fmt(value, "C"), f"Capacitor_SMD:C_{size}_{METRIC[size]}", block, **fields)
+        self._wire2(ref, net_a, net_b)
+        return ref
+
+    def _wire2(self, ref: str, net_a: str | None, net_b: str | None) -> None:
+        if net_a:
+            self.circ.connect(net_a, (ref, "1"))
+        if net_b:
+            self.circ.connect(net_b, (ref, "2"))
+
+    def rating(self, net: str) -> float:
+        """Capacitor voltage rating for a net: at least twice the rail, standard step."""
+        v = self.rails.get(net, 5.0)
+        return next(s for s in (6.3, 10, 16, 25, 35, 50, 100) if s >= 1.8 * v)
+
+    def note(self, block: str, text: str) -> None:
+        self.block_notes.setdefault(block, []).append(text)
+
+
+# ------------------------------------------------------------------------ parts
+
+def resolve_part(d: Design, entry: dict) -> tuple[str, str]:
+    """(lib_id, footprint) for a spec part, from KiCad's libraries or the project library."""
+    mpn = entry.get("mpn", "")
+    if entry.get("symbol"):
+        lib_id = entry["symbol"]
+    else:
+        hits = find_symbol(mpn)
+        if not hits:
+            lib_id = ""
+        else:
+            lib_id = hits[0][1]
+            if len(hits) > 1 and hits[1][0] == hits[0][0]:
+                d.warnings.append(f"{entry.get('ref')}: several symbols match {mpn}: "
+                                  + ", ".join(h[1] for h in hits[:4]) + f"; using {lib_id}")
+    fp = entry.get("footprint", "")
+    if not fp:
+        base = re.split(r"[-_]", mpn)[0]
+        fps = find_footprint(base) if len(base) >= 5 else []
+        if fps:
+            fp = fps[0]
+    return lib_id, fp
+
+
+ROLE_RECIPES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"usb.?c", re.I), "usb_c"),
+    (re.compile(r"\bbuck\b|step.?down", re.I), "buck"),
+    (re.compile(r"\bldo\b|linear reg", re.I), "ldo"),
+    (re.compile(r"\bmcu\b|microcontroller", re.I), "mcu"),
+    (re.compile(r"sensor|eeprom|i2c", re.I), "i2c_device"),
+]
+
+
+def recipe_for(role: str) -> str:
+    for rx, name in ROLE_RECIPES:
+        if rx.search(role):
+            return name
+    return "generic"
+
+
+# ------------------------------------------------------------------------ MCU pins
+
+def _strip_alt(name: str) -> tuple[str, str | None]:
+    m = re.fullmatch(r"(\S+)\s*\((\w+)\)", name)
+    return (m.group(1), m.group(2)) if m else (name, None)
+
+
+def mcu_functions(d: Design) -> dict[str, list[tuple[str, str]]]:
+    """function (I2C1_SCL) -> [(pin number, exact alternate name)], plain alternates first."""
+    sym = d.circ.lib().get(d.circ.parts[d.mcu].lib_id)
+    out: dict[str, list[tuple[str, str]]] = {}
+    for pin in walk(sym.node, "pin"):
+        num = str(find(pin, "number")[1])
+        for alt in find_all(pin, "alternate"):
+            func, remap = _strip_alt(str(alt[1]))
+            out.setdefault(func, []).append((num, str(alt[1])))
+    for func in out:
+        out[func].sort(key=lambda t: ("(" in t[1], int(t[0]) if t[0].isdigit() else 0))
+    return out
+
+
+def assign_pins(d: Design, patterns: list[str], label: str) -> dict[str, tuple[str, str]]:
+    """Find one peripheral instance providing every function in patterns ('I2C{n}_SCL').
+
+    Returns {pattern: (pin number, alternate)} using pins not used yet."""
+    funcs = mcu_functions(d)
+    for n in ["", *range(1, 10)]:
+        got: dict[str, tuple[str, str]] = {}
+        taken = set(d.used_pins)
+        for pat in patterns:
+            name = pat.format(n=n)
+            choice = next(((p, a) for p, a in funcs.get(name, []) if p not in taken), None)
+            if choice is None:
+                break
+            got[pat] = choice
+            taken.add(choice[0])
+        if len(got) == len(patterns):
+            d.used_pins |= {p for p, _a in got.values()}
+            return got
+    raise DesignError(f"{d.circ.parts[d.mcu].value}: no free pins provide {label} ({', '.join(patterns)})")
+
+
+def mcu_connect(d: Design, net: str, pin: str, alternate: str) -> None:
+    d.circ.connect(net, (d.mcu, pin))
+    d.circ.parts[d.mcu].alternates[pin] = alternate
+
+
+# ------------------------------------------------------------------------ recipes
+
+def recipe_usb_c(d: Design, ref: str, entry: dict) -> None:
+    """USB-C receptacle, sink only, USB 2.0: Rd 5.1k on CC1/CC2, ESD on D+/D-, shield RC."""
+    blk = d.circ.parts[ref].block
+    c = d.circ
+    c.connect("VBUS", (ref, "VBUS"))
+    c.connect("GND", (ref, "GND"))
+    c.connect("USB_D+", (ref, "D+"))
+    c.connect("USB_D-", (ref, "D-"))
+    c.no_connect(ref, "SBU1", "SBU2")
+    for cc in ("CC1", "CC2"):
+        r = d.R(5.1e3, blk, net_a=f"USB_{cc}", net_b="GND")
+        c.connect(f"USB_{cc}", (ref, cc))
+    d.note(blk, "CC1/CC2: Rd = 5.1k to GND (sink, USB-C spec), separate per CC pin")
+    sh = d.R(1e6, blk, net_a="USB_SHIELD", net_b="GND", tol="5%")
+    d.C(4.7e-9, blk, "USB_SHIELD", "GND", voltage=100)
+    c.connect("USB_SHIELD", (ref, "SHIELD"))
+    d.note(blk, "Shield to GND through 1M || 4.7n (ESD path, no ground loop through the cable)")
+    esd = c.add("U", "Power_Protection:USBLC6-2SC6", "USBLC6-2SC6", "Package_TO_SOT_SMD:SOT-23-6", blk,
+                MPN="USBLC6-2SC6")
+    c.connect("USB_D+", (esd, "I/O1"))
+    c.connect("USB_D-", (esd, "I/O2"))
+    c.connect("VBUS", (esd, "VBUS"))
+    c.connect("GND", (esd, "GND"))
+    d.note(blk, "USBLC6-2SC6 next to J1: D+/D- ESD clamp; route through its pads")
+    d.rails.setdefault("VBUS", 5.0)
+    d.interfaces.setdefault("USB2", {})["connector"] = ref
+
+
+BUCKS = {
+    # family prefix: datasheet application circuit (TPS6213x, SLVSAG7)
+    "TPS6213": {"vfb": 0.8, "l": 2.2e-6, "cin": 10e-6, "cout": 22e-6, "css": 3.3e-9, "rpg": 100e3,
+                "vin_max": 17, "pins": {"vin": "VIN", "sw": "SW", "vos": "VOS", "fb": "FB", "en": "EN",
+                                        "pg": "PG", "ss": "SS/TR", "fsw": "FSW", "def": "DEF", "gnd": "GND"},
+                "notes": ["FSW to GND: 2.5 MHz; DEF to GND: nominal output",
+                          "SS/TR 3.3n: about 1 ms soft start", "L 2.2u, Isat >= 3 A, e.g. Coilcraft XAL4020-222"],
+                "inductor_fp": "Inductor_SMD:L_Coilcraft_XAL4020-XXX"},
+}
+
+
+def recipe_buck(d: Design, ref: str, entry: dict) -> None:
+    part = d.circ.parts[ref]
+    blk = part.block
+    fam = next((k for k in BUCKS if part.value.upper().startswith(k)), None)
+    if fam is None:
+        raise DesignError(f"{ref} {part.value}: no buck recipe yet (known: {', '.join(BUCKS)}); "
+                          "add one to pcbai/design.py BUCKS from the datasheet's application circuit")
+    k = BUCKS[fam]
+    p = k["pins"]
+    vin = entry.get("input", "VBUS")
+    vout_net, vout = output_rail(d, entry)
+    if d.rails.get(vin, 5.0) > k["vin_max"]:
+        raise DesignError(f"{ref}: input {vin} above {k['vin_max']} V")
+    c = d.circ
+    c.connect(vin, (ref, p["vin"]), (ref, p["en"]))
+    c.connect("GND", (ref, p["gnd"]), (ref, p["fsw"]), (ref, p["def"]))
+    sw = f"SW_{ref}"
+    c.connect(sw, (ref, p["sw"]))
+    c.connect(vout_net, (ref, p["vos"]))
+    lref = c.add("L", "Device:L", fmt(k["l"], "H"), k["inductor_fp"], blk, Current="3A")
+    c.connect(sw, (lref, "1"))
+    c.connect(vout_net, (lref, "2"))
+    d.C(k["cin"], blk, vin, "GND", voltage=d.rating(vin))
+    d.C(100e-9, blk, vin, "GND", voltage=d.rating(vin))
+    d.C(k["cout"], blk, vout_net, "GND", voltage=d.rating(vout_net))
+    # feedback divider: Vout = Vfb * (1 + Rtop / Rbot)
+    rbot = 100e3
+    rtop = e96(rbot * (vout / k["vfb"] - 1))
+    real = k["vfb"] * (1 + rtop / rbot)
+    fb = f"FB_{ref}"
+    d.R(rtop, blk, net_a=vout_net, net_b=fb)
+    d.R(rbot, blk, net_a=fb, net_b="GND")
+    c.connect(fb, (ref, p["fb"]))
+    ss = f"SS_{ref}"
+    d.C(k["css"], blk, ss, "GND", voltage=d.rating(vout_net))
+    c.connect(ss, (ref, p["ss"]))
+    pg = f"PG_{ref}"
+    d.R(k["rpg"], blk, net_a=pg, net_b=vout_net)
+    c.connect(pg, (ref, p["pg"]))
+    d.interfaces.setdefault("power_good", {})[pg] = ref
+    d.note(blk, f"Vout = {k['vfb']} V x (1 + {fmt(rtop, 'R')}/{fmt(rbot, 'R')}) = {real:.3f} V "
+                f"(target {vout} V, {100 * (real - vout) / vout:+.1f}%)")
+    for n in k["notes"]:
+        d.note(blk, n)
+
+
+def output_rail(d: Design, entry: dict) -> tuple[str, float]:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*V", entry.get("role", ""))
+    rails = d.spec.get("power", {}).get("rails", [])
+    if entry.get("output"):
+        r = next((r for r in rails if r["name"] == entry["output"]), None)
+        if r:
+            return r["name"], float(r["voltage"])
+    if m:
+        v = float(m.group(1))
+        r = next((r for r in rails if abs(float(r["voltage"]) - v) < 0.05), None)
+        if r:
+            return r["name"], v
+        return f"+{str(v).replace('.', 'V')}", v
+    if rails:
+        return rails[0]["name"], float(rails[0]["voltage"])
+    raise DesignError(f"{entry.get('ref')}: output voltage unknown (say e.g. '3.3 V buck' or add power.rails)")
+
+
+def recipe_ldo(d: Design, ref: str, entry: dict) -> None:
+    blk = d.circ.parts[ref].block
+    vin = entry.get("input", "VBUS")
+    vout_net, _v = output_rail(d, entry)
+    c = d.circ
+    sym = c.lib().get(c.parts[ref].lib_id)
+    names = {p.name for p in sym.pins}
+    c.connect(vin, (ref, "VIN" if "VIN" in names else "IN"))
+    c.connect(vout_net, (ref, "VOUT" if "VOUT" in names else "OUT"))
+    c.connect("GND", (ref, "GND"))
+    if "EN" in names:
+        c.connect(vin, (ref, "EN"))
+    for p in sym.pins:
+        if p.name in ("NC", "DNC") and c.net_of(ref, p.number) is None:
+            c.no_connect(ref, p.number)
+    d.C(1e-6, blk, vin, "GND", voltage=d.rating(vin))
+    d.C(1e-6, blk, vout_net, "GND", voltage=d.rating(vout_net))
+    d.note(blk, "Input/output 1u ceramic as in the datasheet's typical application")
+
+
+MCU_FAMILY = {
+    # pins the KiCad symbol names only by their GPIO (shared pads)
+    "STM32G0": {"reset_pin_name": "PF2", "notes": ["NRST shares PF2 (pin 10 on LQFP48): keep it as NRST in option bytes",
+                                                   "BOOT0 shares PA14/SWCLK: boot selection via nBOOT_SEL option bit"]},
+}
+
+
+def recipe_mcu(d: Design, ref: str, entry: dict) -> None:
+    d.mcu = ref
+    blk = d.circ.parts[ref].block
+    c = d.circ
+    rail = entry.get("supply") or next(iter(n for n, v in d.rails.items() if 1.7 < v < 3.7), "+3V3")
+    sym = c.lib().get(c.parts[ref].lib_id)
+    fam = next((v for k, v in MCU_FAMILY.items() if c.parts[ref].value.upper().startswith(k)), {})
+    n_vdd = 0
+    for p in sym.pins:
+        if GROUND_PIN.match(p.name):
+            c.connect("GND", (ref, p.number))
+        elif SUPPLY_PIN.match(p.name):
+            c.connect(rail, (ref, p.number))
+            d.used_pins.add(p.number)
+            if p.name.upper().startswith("VREF"):
+                d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+                d.C(1e-6, blk, rail, "GND", voltage=d.rating(rail))
+                d.note(blk, f"{p.name} (pin {p.number}): 100n + 1u at the pin")
+            else:
+                d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+                n_vdd += 1
+    d.C(4.7e-6, blk, rail, "GND", voltage=d.rating(rail))
+    d.note(blk, f"{n_vdd} x 100n, one per supply pin, placed at the pin; 4.7u bulk")
+    reset = next((p for p in sym.pins if re.fullmatch(r"~?\{?N?RST\}?|~\{RESET\}|NRST", p.name)), None)
+    if reset is None and fam.get("reset_pin_name"):
+        reset = next(p for p in sym.pins if p.name == fam["reset_pin_name"])
+    if reset is not None:
+        c.connect("NRST", (ref, reset.number))
+        d.used_pins.add(reset.number)
+        d.C(100e-9, blk, "NRST", "GND", voltage=d.rating(rail))
+        d.note(blk, "NRST: 100n to GND (reset filter)")
+    for n in fam.get("notes", []):
+        d.note(blk, n)
+    d.rails.setdefault(rail, 3.3)
+    d.interfaces.setdefault("mcu", {})["rail"] = rail
+
+
+def recipe_i2c_device(d: Design, ref: str, entry: dict) -> None:
+    blk = d.circ.parts[ref].block
+    c = d.circ
+    rail = entry.get("supply") or d.interfaces.get("mcu", {}).get("rail", "+3V3")
+    sym = c.lib().get(c.parts[ref].lib_id)
+    for p in sym.pins:
+        name = re.sub(r"~\{([^}]*)\}", r"\1", p.name).upper()
+        if GROUND_PIN.match(name):
+            c.connect("GND", (ref, p.number))
+        elif SUPPLY_PIN.match(name):
+            c.connect(rail, (ref, p.number))
+        elif name in ("SDA", "SDI/SDA", "SDA/SDI"):
+            c.connect("I2C_SDA", (ref, p.number))
+        elif name in ("SCL", "SCK/SCL", "SCL/SCK"):
+            c.connect("I2C_SCL", (ref, p.number))
+        elif re.fullmatch(r"A\d|ADDR|ADR|SA0|ADD\d", name):
+            c.connect("GND", (ref, p.number))
+            d.note(blk, f"{ref} {p.name} to GND (I2C address select)")
+        elif name in ("NC", "DNC"):
+            c.no_connect(ref, p.number)
+    d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+    d.note(blk, f"{ref}: 100n at VDD")
+    d.interfaces.setdefault("I2C", {}).setdefault("devices", []).append(ref)
+
+
+def recipe_generic(d: Design, ref: str, entry: dict) -> None:
+    blk = d.circ.parts[ref].block
+    c = d.circ
+    rail = entry.get("supply") or d.interfaces.get("mcu", {}).get("rail", "+3V3")
+    sym = c.lib().get(c.parts[ref].lib_id)
+    for p in sym.pins:
+        if GROUND_PIN.match(p.name):
+            c.connect("GND", (ref, p.number))
+        elif SUPPLY_PIN.match(p.name):
+            c.connect(rail, (ref, p.number))
+            d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+    d.warnings.append(f"{ref} {c.parts[ref].value}: no recipe for role {entry.get('role')!r}; only power pins "
+                      "were connected, connect the rest in 'connections:'")
+
+
+RECIPES = {"usb_c": recipe_usb_c, "buck": recipe_buck, "ldo": recipe_ldo, "mcu": recipe_mcu,
+           "i2c_device": recipe_i2c_device, "generic": recipe_generic}
+ORDER = ["usb_c", "buck", "ldo", "mcu", "i2c_device", "generic"]
+
+
+# ------------------------------------------------------------------------ interfaces
+
+def iface_i2c(d: Design, spec: dict) -> None:
+    if "I2C" not in d.interfaces:
+        d.warnings.append("I2C interface requested but no I2C device in the parts list")
+        return
+    rail = d.interfaces["mcu"]["rail"]
+    r = parse_value(f"{spec.get('pullups_kohm', 4.7)}k")
+    blk = d.circ.parts[d.interfaces["I2C"]["devices"][0]].block
+    d.R(r, blk, net_a="I2C_SCL", net_b=rail, tol="5%")
+    d.R(r, blk, net_a="I2C_SDA", net_b=rail, tol="5%")
+    d.note(blk, f"I2C pull-ups {fmt(r, 'R')} to {rail} (one pair per bus)")
+    if d.mcu:
+        pins = assign_pins(d, ["I2C{n}_SCL", "I2C{n}_SDA"], "I2C")
+        (scl, scl_alt), (sda, sda_alt) = pins["I2C{n}_SCL"], pins["I2C{n}_SDA"]
+        mcu_connect(d, "I2C_SCL", scl, scl_alt)
+        mcu_connect(d, "I2C_SDA", sda, sda_alt)
+
+
+def iface_usb2(d: Design, spec: dict) -> None:
+    if not d.mcu:
+        return
+    pins = assign_pins(d, ["USB_DP", "USB_DM"], "USB")
+    mcu_connect(d, "USB_D+", *pins["USB_DP"])
+    mcu_connect(d, "USB_D-", *pins["USB_DM"])
+    ohm = spec.get("diff_pair_ohm", 90)
+    d.note(d.circ.parts[d.mcu].block, f"USB_D+/USB_D-: {ohm} ohm differential pair, length matched")
+
+
+def iface_swd(d: Design, spec: dict) -> None:
+    if not d.mcu:
+        return
+    c = d.circ
+    conn = str(spec.get("connector", "")).lower()
+    if "tc2030" in conn or "tag" in conn:
+        lib_id, label = "Connector:Conn_ARM_SWD_TagConnect_TC2030", "Tag-Connect TC2030"
+    else:
+        lib_id, label = "Connector:Conn_ARM_JTAG_SWD_10", "ARM 10-pin SWD"
+    blk = "swd"
+    c.blocks.setdefault(blk, f"SWD debug ({label})")
+    sym = c.lib().get(lib_id)
+    fp = sym.props.get("Footprint") or "Connector_PinHeader_1.27mm:PinHeader_2x05_P1.27mm_Vertical_SMD"
+    j = c.add("J", lib_id, label, fp, blk)
+    pins = assign_pins(d, ["SYS_SWDIO", "SYS_SWCLK"], "SWD")
+    mcu_connect(d, "SWDIO", *pins["SYS_SWDIO"])
+    mcu_connect(d, "SWCLK", *pins["SYS_SWCLK"])
+    rail = d.interfaces["mcu"]["rail"]
+    for p in sym.pins:
+        n = re.sub(r"~\{([^}]*)\}", r"\1", p.name).upper()
+        if n in ("VCC", "VTREF", "VREF"):
+            c.connect(rail, (j, p.number))
+        elif GROUND_PIN.match(n) or n.startswith("GND"):
+            c.connect("GND", (j, p.number))
+        elif n in ("SWDIO", "SWDIO/TMS"):
+            c.connect("SWDIO", (j, p.number))
+        elif n in ("SWCLK", "SWCLK/TCK"):
+            c.connect("SWCLK", (j, p.number))
+        elif n in ("RESET", "NRST", "NRESET"):
+            if "NRST" in c.nets:
+                c.connect("NRST", (j, p.number))
+            else:
+                c.no_connect(j, p.number)
+        else:
+            c.no_connect(j, p.number)
+    d.note(blk, "SWO not connected: Cortex-M0+ has no SWO" if "STM32G0" in c.parts[d.mcu].value.upper()
+           else "SWO not used")
+
+
+INTERFACES = {"I2C": iface_i2c, "USB2": iface_usb2, "SWD": iface_swd}
+
+
+def mounting_holes(d: Design) -> None:
+    mh = d.spec.get("board", {}).get("mounting_holes")
+    if not mh:
+        return
+    dia = float(mh.get("diameter_mm", 3.2))
+    size = {3.2: "M3", 2.7: "M2.5", 2.2: "M2", 4.3: "M4"}.get(dia)
+    fp = f"MountingHole:MountingHole_{dia:g}mm_{size}" if size else f"MountingHole:MountingHole_{dia:g}mm"
+    d.circ.blocks.setdefault("mech", "Mounting holes")
+    for _ in range(int(mh.get("count", 4))):
+        d.circ.add("H", "Mechanical:MountingHole", "MountingHole", fp, "mech")
+
+
+# ------------------------------------------------------------------------ builder
+
+def load_spec(path: Path) -> dict:
+    spec = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(spec, dict) or "parts" not in spec:
+        raise DesignError(f"{path}: a spec needs at least 'name' and 'parts'")
+    return spec
+
+
+def build_circuit(spec: dict, extra_libs: list[Path] | None = None) -> Design:
+    circ = Circuit(spec.get("name", "design"))
+    circ._lib = SymbolLibrary(extra=extra_libs)
+    d = Design(spec, circ, passive=str(spec.get("constraints", {}).get("passive_size", "0402")))
+    for r in spec.get("power", {}).get("rails", []):
+        d.rails[r["name"]] = float(r["voltage"])
+    if re.search(r"usb", str(spec.get("power", {}).get("input", "")), re.I):
+        d.rails.setdefault("VBUS", 5.0)
+    entries = []
+    for e in spec["parts"]:
+        lib_id, fp = resolve_part(d, e)
+        recipe = e.get("recipe") or recipe_for(e.get("role", ""))
+        if recipe == "usb_c" and not lib_id.startswith("Connector:USB_C"):
+            lib_id = "Connector:USB_C_Receptacle_USB2.0_16P"  # generic receptacle symbol, part's own footprint
+        if not lib_id:
+            raise DesignError(f"{e.get('ref')} {e.get('mpn')}: no KiCad symbol found. Make one with "
+                              f"'python -m pcbai part <datasheet.pdf> --name {e.get('mpn')}' and add "
+                              "'symbol: pcbai:<name>' to the part, or give 'symbol: Library:Name'")
+        blk = recipe + "_" + e["ref"]
+        title = {"usb_c": "USB-C input, ESD", "buck": f"{e.get('role', 'Buck')} ({e.get('mpn')})",
+                 "ldo": f"{e.get('role', 'LDO')} ({e.get('mpn')})", "mcu": f"MCU ({e.get('mpn')})",
+                 }.get(recipe, f"{e.get('role', 'Part')} ({e.get('mpn')})")
+        circ.blocks[blk] = title[:1].upper() + title[1:]
+        fields = {"MPN": e["mpn"]} if e.get("mpn") else {}
+        ref = circ.add(re.sub(r"\d+$", "", e["ref"]) or "U", lib_id, e.get("mpn") or lib_id.split(":")[1],
+                       fp, blk, ref=e["ref"], **fields)
+        entries.append((recipe, ref, e))
+    for recipe in ORDER:
+        for rname, ref, e in entries:
+            if rname == recipe:
+                RECIPES[recipe](d, ref, e)
+    for itf in spec.get("interfaces", []):
+        kind = str(itf.get("type", "")).upper()
+        if kind not in INTERFACES:
+            d.warnings.append(f"interface {kind}: not supported yet")
+            continue
+        INTERFACES[kind](d, itf)
+    for con in spec.get("connections", []) or []:
+        net, pins = con["net"], con["pins"]
+        circ.connect(net, *[tuple(p.split(".", 1)) for p in pins])
+    mounting_holes(d)
+    if d.mcu:  # unused MCU pins: no-connect flags
+        sym = circ.lib().get(circ.parts[d.mcu].lib_id)
+        for p in sym.pins:
+            if circ.net_of(d.mcu, p.number) is None and (d.mcu, p.number) not in circ.no_connects:
+                circ.no_connect(d.mcu, p.number)
+    for blk, notes in d.block_notes.items():
+        circ.block_notes[blk] = notes
+    if "VBUS" in circ.nets:
+        circ.flag_nets.add("VBUS")
+    return d
