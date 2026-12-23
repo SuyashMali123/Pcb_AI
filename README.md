@@ -1,6 +1,6 @@
 # pcb-ai
 
-An open, locally runnable AI assistant for KiCad 8/9 PCB design.
+An open, locally runnable AI assistant for KiCad 9/10 PCB design.
 
 The goal: give it component datasheets plus a request such as *"4-layer, 50 x 40 mm,
 STM32 + USB-C + 3.3 V buck"*, and get back KiCad symbols, footprints, 3D STEP models,
@@ -19,7 +19,9 @@ generator, CadQuery and `kicad-cli` turn into geometry and check.
 | RAG | Local knowledge index (`knowledge/` -> SQLite FTS5/BM25, cites file + page) | **working** |
 | 1c | Fine-tune model A: datasheet pages -> package parameter JSON | planned |
 | 1d | Footprint: parameters -> `.kicad_mod` via KiCad's generator, checked with kicad-cli | **working** (identical to KiCad's own output for 1,085/1,085 packages) |
-| 1e | Symbol (`.kicad_sym`) and 3D model (`.step`) generators | next |
+| 1e | Symbol: pin table -> `.kicad_sym` (KLC layout, pin/pad cross-check) | **working** (2,457 KiCad stock pinouts rebuilt, all load in KiCad) |
+| 1f | 3D model: same parameters -> `.step` via KiCad's CadQuery scripts, checked against the courtyard | **working** (645/648 dataset packages pass; the 3 failures are errors in the upstream data) |
+| 1g | One command: datasheet PDF -> footprint + symbol + STEP, user confirms the numbers | next |
 | 2 | Model B: text spec -> netlist (SKiDL), checked with `kicad-cli sch erc` | planned |
 | 3 | Placement + routing (Freerouting + rules), checked with `kicad-cli pcb drc` | planned |
 
@@ -33,7 +35,7 @@ Training runs in the cloud (Kaggle / Colab free GPUs). Everything else runs on a
 | RAM | 8 GB (1.5–3B model) | 16 GB (7B model, 4-bit) |
 | GPU | none (CPU inference; Intel Iris Xe optional via OpenVINO) | same |
 | Disk | 20 GB free | 50 GB |
-| Software | Python 3.10+, git, KiCad 8 or 9, Java 17 (Freerouting) | |
+| Software | Python 3.10+, git, KiCad 9 or 10, Java 17 (Freerouting) | |
 
 ## Repository layout
 
@@ -42,8 +44,7 @@ data_pipeline/   scripts that fetch sources and build datasets
 rag/             local knowledge index: ingest + search (python -m rag)
 knowledge/       YOUR reference documents (git-ignored; see knowledge/README.md)
 designs/         per-board inputs: spec.yaml, datasheets, mechanical (example/ tracked)
-pcbai/           the tools: footprint generation, datasheet page finder, kicad-cli checks
-generators/      symbol / STEP generators (phase 1e)
+pcbai/           the tools: footprint, symbol and STEP generation, page finder, checks
 training/        Kaggle/Colab fine-tuning notebooks (phase 1c)
 inference/       local model serving + ERC/DRC check loop
 tests/           unit tests (python -m unittest -v)
@@ -57,7 +58,7 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 
 ./data_pipeline/fetch_sources.sh                       # shallow-clone upstream sources
-pip install -e data/raw/kfg-kicad9                     # KiCad's footprint generator (KiCad 9 format)
+pip install -e "data/raw/kfg-kicad9[3d]"               # KiCad's generator (KiCad 9 format) + CadQuery for STEP
 python -m data_pipeline.collect_footprint_params       # -> data/processed/footprint_params.jsonl
 python -m data_pipeline.download_datasheets --limit 20 # try a few, then run without --limit
 python -m unittest -v
@@ -73,9 +74,36 @@ python -m pcbai find-page datasheet.pdf --package QFN --pins 32 --body 5x5 --pit
 python -m pcbai footprint --from-dataset SOIC-8_3.9x4.9mm_P1.27mm --dump > my_part.json
 #   ...edit my_part.json with the numbers from your datasheet...
 python -m pcbai footprint my_part.json --out build/footprints
+
+# ...and its 3D model: <Library>.3dshapes/<name>.step, checked against the footprint
+python -m pcbai footprint my_part.json --3d
+
+# Pin table -> schematic symbol, checked against the footprint's pads, then loaded in KiCad
+python -m pcbai symbol pins.csv --name TPS62130RGT \
+    --footprint-file build/footprints/Package_DFN_QFN.pretty/QFN-16-1EP_3x3mm_P0.5mm_EP1.7x1.7mm.kicad_mod
 ```
 
-Footprints use **KiCad 9 file format** and open in KiCad 9 and 10. KiCad 8 cannot open them.
+**Pin table** (`.csv`, `.json` or `.yaml`): columns `pin`, `name`, and optionally `type`,
+`side` (left/right/top/bottom) and `hidden`. Several pins may share a row (`1, 2, 3,SW,O`).
+`type` accepts KiCad names (`power_in`, `bidirectional`, ...) and datasheet shorthand
+(`I`, `O`, `I/O`, `P`, `G`, `OD`, `NC`, ...). A missing type is guessed from the name
+(GND, VDD, PA0, EN, ...) and reported so you can confirm it.
+
+**Symbol layout** follows KiCad Library Conventions: 100 mil grid, supplies on top, ground at
+the bottom, inputs left, outputs right, I/O balanced and grouped (PA0..PA15 together).
+Same-named pins are stacked with one visible pin and the others hidden and passive, so no
+hidden power pin creates an implicit net. NC pins are never stacked. The symbol is written
+only if every pin has a footprint pad and every pad has a pin.
+
+**3D models** come from KiCad's own CadQuery scripts. Besides the footprint numbers they need
+heights (`overall_height`, or two of `body_height` / `body_pcb_gap` / `overall_height`), the lead
+thickness `lead_height` for gull-wing parts and `ball_diameter` for BGAs; the tool tells you
+what is missing. Each STEP file is checked: valid solids, sitting on the board, centred on the
+footprint and inside the courtyard. The footprint is pointed at the STEP file through
+`${KIPRJMOD}/pcbai_lib/...`: copy the output folder into your KiCad project as `pcbai_lib`,
+or pass `--model-prefix`.
+
+Footprints and symbols use the **KiCad 9 file format** and open in KiCad 9 and 10. KiCad 8 cannot open them.
 Supported package families: gull-wing (SOIC, SSOP, TSSOP, MSOP, QFP, SOT), no-lead
 (QFN, DFN, SON, LGA), grid array (BGA, WLCSP) and PLCC. The kicad-cli check finds KiCad
 whether it is installed natively or as a Flatpak (`flatpak install flathub org.kicad.KiCad`).
@@ -86,6 +114,8 @@ Checks you can re-run:
 python -m unittest -v                         # unit tests
 python -m tests.roundtrip_footprints --ref <dir of KiCad reference output>   # see file header
 python -m tests.eval_pagefind                 # page finder vs KiCad librarians' page references
+python tests/sweep_models.py --jobs 4         # build + check a STEP model for every dataset package
+python tests/sweep_symbols.py                 # rebuild KiCad's stock symbols from pin tables, load in KiCad
 ```
 
 ## Giving the assistant external data

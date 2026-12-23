@@ -10,6 +10,12 @@
     python -m pcbai footprint --from-dataset QFN-32-1EP_5x5mm_P0.5mm_EP3.1x3.1mm --out build/fp
     python -m pcbai footprint --from-dataset QFN-32-1EP_5x5mm_P0.5mm_EP3.1x3.1mm --dump > params.json
 
+    # footprint + 3D model (.step), model checked against the footprint courtyard
+    python -m pcbai footprint params.json --3d
+
+    # pin table (CSV/JSON/YAML) -> schematic symbol, checked against the footprint
+    python -m pcbai symbol pins.csv --name TPS62130 --footprint-file build/footprints/X.pretty/Y.kicad_mod
+
 params.json format:
     {"family": "no_lead", "name": "MyChip_QFN-32", "datasheet": "https://...",
      "params": {"device_type": "QFN", "num_pins_x": 8, "num_pins_y": 8,
@@ -23,8 +29,8 @@ import json
 import sys
 from pathlib import Path
 
-from pcbai.footprint import SUPPORTED_FAMILIES, FootprintError, generate_footprint
-from pcbai.kicad import check_footprint_library, kicad_cli_command
+from pcbai.footprint import DEFAULT_MODEL_PREFIX, SUPPORTED_FAMILIES, FootprintError, generate_footprint
+from pcbai.kicad import check_footprint_library, check_symbol_library, kicad_cli_command
 from pcbai.pagefind import PackageHint, rank_pages
 
 DATASET = Path("data/processed/footprint_params.jsonl")
@@ -75,21 +81,33 @@ def cmd_footprint(args: argparse.Namespace) -> int:
         sys.exit(f"family must be one of {sorted(SUPPORTED_FAMILIES)}, got {family!r}")
     try:
         result = generate_footprint(family, job["params"], args.out,
-                                    datasheet=job.get("datasheet"), name=job.get("name"))
+                                    datasheet=job.get("datasheet"), name=job.get("name"),
+                                    model=args.model, model_prefix=args.model_prefix)
     except FootprintError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    for path in result.files:
+    for path in result.files + result.models:
         print(f"wrote {path}")
     for warning in result.warnings:
         print(f"generator: {warning}", file=sys.stderr)
 
     if args.no_check:
         return 0
+    status = 0
+    if result.models:
+        from pcbai.model3d import check_model
+        for fp in result.files:
+            step = max((m for m in result.models if fp.stem.startswith(m.stem)), key=lambda m: len(m.stem))
+            chk = check_model(step, fp)
+            w, d, h = chk.box.size if chk.box else (0, 0, 0)
+            print(f"3D check {step.name}: {'OK' if chk.ok else 'FAILED'} ({w:.2f} x {d:.2f} x {h:.2f} mm)"
+                  + (f" vs {fp.name}" if len(result.files) > 1 else ""))
+            for problem in chk.problems:
+                print(f"  {problem}", file=sys.stderr)
+                status = 1
     if kicad_cli_command() is None:
         print("note: KiCad not found, skipped the kicad-cli load check", file=sys.stderr)
-        return 0
-    status = 0
+        return status
     for pretty in sorted({p.parent for p in result.files}):
         ok, log = check_footprint_library(pretty)
         print(f"kicad-cli check {pretty.name}: {'OK' if ok else 'FAILED'} ({log.splitlines()[0]})")
@@ -97,6 +115,50 @@ def cmd_footprint(args: argparse.Namespace) -> int:
             print(log, file=sys.stderr)
             status = 1
     return status
+
+
+def cmd_symbol(args: argparse.Namespace) -> int:
+    from pcbai.symbol import (SymbolError, SymbolSpec, check_symbol_footprint, check_symbol_node,
+                              load_pin_table, make_symbol, write_library)
+    try:
+        pins = load_pin_table(args.pins)
+        footprint = args.footprint or ""
+        if args.footprint_file and not footprint:
+            footprint = f"{args.footprint_file.parent.stem}:{args.footprint_file.stem}"
+        spec = SymbolSpec(name=args.name, pins=pins, reference=args.reference, value=args.value,
+                          footprint=footprint, datasheet=args.datasheet or "",
+                          description=args.description or "", keywords=args.keywords or "",
+                          fp_filters=args.fp_filters or "")
+        node, _layout, warnings = make_symbol(spec)
+    except (SymbolError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    problems = check_symbol_node(node)
+    if args.footprint_file:
+        if not args.footprint_file.is_file():
+            print(f"error: footprint file {args.footprint_file} not found", file=sys.stderr)
+            return 1
+        problems += check_symbol_footprint(pins, args.footprint_file)
+    for w in warnings:
+        print(f"warning: {w}", file=sys.stderr)
+    if problems:
+        for prob in problems:
+            print(f"error: {prob}", file=sys.stderr)
+        print("symbol not written", file=sys.stderr)
+        return 1
+    write_library(args.lib, [node])
+    print(f"wrote {args.name} ({len(pins)} pins) to {args.lib}")
+    if args.no_check:
+        return 0
+    if kicad_cli_command() is None:
+        print("note: KiCad not found, skipped the kicad-cli load check", file=sys.stderr)
+        return 0
+    ok, log, svgs = check_symbol_library(args.lib)
+    print(f"kicad-cli check {args.lib.name}: {'OK' if ok else 'FAILED'} ({log.splitlines()[0]}); "
+          f"preview: {svgs[0].parent if svgs else '-'}")
+    if not ok:
+        print(log, file=sys.stderr)
+    return 0 if ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -117,8 +179,29 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--from-dataset", metavar="NAME", help="use a package from the dataset")
     p.add_argument("--out", type=Path, default=Path("build/footprints"))
     p.add_argument("--dump", action="store_true", help="print the params JSON instead of generating")
-    p.add_argument("--no-check", action="store_true", help="skip the kicad-cli load check")
+    p.add_argument("--3d", dest="model", action="store_true",
+                   help="also build the STEP model (needs heights and lead thickness)")
+    p.add_argument("--model-prefix", default=DEFAULT_MODEL_PREFIX,
+                   help=f"path the footprint uses to find the STEP file (default {DEFAULT_MODEL_PREFIX})")
+    p.add_argument("--no-check", action="store_true", help="skip the kicad-cli and 3D checks")
     p.set_defaults(func=cmd_footprint)
+
+    p = sub.add_parser("symbol", help="pin table (CSV/JSON/YAML) -> .kicad_sym (KiCad 9+)")
+    p.add_argument("pins", type=Path, help="pin table with columns pin,name[,type][,side][,hidden]")
+    p.add_argument("--name", required=True, help="symbol name, e.g. TPS62130RGT")
+    p.add_argument("--lib", type=Path, default=Path("build/footprints/pcbai.kicad_sym"),
+                   help="library file; an existing symbol with the same name is replaced")
+    p.add_argument("--reference", default="U")
+    p.add_argument("--value")
+    p.add_argument("--footprint", help="footprint as Library:Name")
+    p.add_argument("--footprint-file", type=Path,
+                   help=".kicad_mod to check pins against (and to fill --footprint)")
+    p.add_argument("--datasheet")
+    p.add_argument("--description")
+    p.add_argument("--keywords")
+    p.add_argument("--fp-filters")
+    p.add_argument("--no-check", action="store_true", help="skip the kicad-cli load check")
+    p.set_defaults(func=cmd_symbol)
 
     args = parser.parse_args(argv)
     return args.func(args)

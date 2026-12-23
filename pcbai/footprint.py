@@ -1,8 +1,10 @@
-"""Package parameters -> KiCad footprint (.kicad_mod), via KiCad's own generator.
+"""Package parameters -> KiCad footprint (.kicad_mod) and 3D model (.step), via
+KiCad's own generator.
 
 The model (or a human) decides the numbers; KiCad's footprint generator applies
 IPC-7351 rules and KiCad Library Conventions to draw pads, courtyard, silkscreen
-and fab layers. We never write pad coordinates ourselves.
+and fab layers, and its CadQuery model scripts build the STEP body and leads from
+the same numbers. We never write pad coordinates or geometry ourselves.
 
 The generator is pinned to the last commit that writes the KiCad 9 file format
 (version 20241229), so the output opens in KiCad 9 and later. See
@@ -38,6 +40,14 @@ SUPPORTED_FAMILIES = {
 
 TEMP_PREFIX = "zz_pcbai_tmp_"
 
+# Families with a 3D model generator, and what each needs beyond the footprint data.
+HEIGHT_KEYS = ("body_height", "body_pcb_gap", "overall_height")
+MODEL_FAMILIES = {"gullwing", "no_lead", "grid_array"}
+
+# Where footprints look for our STEP files: ${KIPRJMOD} is the KiCad project folder,
+# so copying the output folder into the project as "pcbai_lib" makes 3D view work.
+DEFAULT_MODEL_PREFIX = "${KIPRJMOD}/pcbai_lib"
+
 
 class FootprintError(RuntimeError):
     """The generator rejected the parameters or produced no footprint."""
@@ -45,9 +55,41 @@ class FootprintError(RuntimeError):
 
 @dataclass
 class FootprintResult:
-    files: list[Path]
+    files: list[Path]                      # .kicad_mod
     log: str = ""
     warnings: list[str] = field(default_factory=list)
+    models: list[Path] = field(default_factory=list)  # .step
+
+
+def missing_3d_params(family: str, spec: dict[str, Any]) -> list[str]:
+    """Return what is missing for a 3D model (empty list = enough data)."""
+    if family not in MODEL_FAMILIES:
+        return [f"no 3D generator for family {family!r}"]
+    missing: list[str] = []
+    heights = [k for k in HEIGHT_KEYS if k in spec]
+    if family == "no_lead":
+        if "overall_height" not in spec:
+            missing.append("overall_height")
+    elif len(heights) < 2:
+        missing.append("two of " + ", ".join(HEIGHT_KEYS) + f" (have: {', '.join(heights) or 'none'})")
+    if family == "gullwing" and "lead_height" not in spec:
+        missing.append("lead_height (lead thickness)")
+    if family == "grid_array" and "ball_diameter" not in spec:
+        missing.append("ball_diameter")
+    return missing
+
+
+def relink_model(kicad_mod: Path, model_prefix: str, lib_name: str, model_name: str) -> None:
+    """Point the footprint's (model ...) at our own STEP file instead of KiCad's
+    stock 3D library, which does not contain custom parts."""
+    text = kicad_mod.read_text(encoding="utf-8")
+    start = text.find('(model "')
+    if start < 0:
+        return
+    q1 = start + len('(model "')
+    q2 = text.find('"', q1)
+    new_path = f"{model_prefix.rstrip('/')}/{lib_name}.3dshapes/{model_name}.step"
+    kicad_mod.write_text(text[:q1] + new_path + text[q2:], encoding="utf-8")
 
 
 def dims_to_generator(dimensions_mm: dict[str, dict[str, float]]) -> dict[str, Any]:
@@ -111,8 +153,11 @@ def generate_footprint(
     name: str | None = None,
     generator_dir: Path = DEFAULT_GENERATOR_DIR,
     timeout_s: int = 120,
+    model: bool = False,
+    model_prefix: str = DEFAULT_MODEL_PREFIX,
 ) -> FootprintResult:
-    """Run KiCad's footprint generator for one package and copy the result to out_dir.
+    """Run KiCad's footprint (and optionally 3D model) generator for one package and
+    copy the result to out_dir.
 
     Args:
         family: one of SUPPORTED_FAMILIES (e.g. "no_lead" for QFN/DFN).
@@ -123,11 +168,17 @@ def generate_footprint(
         name: part key; becomes the footprint name when the spec sets
             name_equal_to_key, otherwise the generator derives the name from the
             dimensions.
+        model: also build <Library>.3dshapes/<name>.step and point the footprint at
+            it (via model_prefix). Needs height/lead data, see missing_3d_params().
     """
     if family not in SUPPORTED_FAMILIES:
         raise FootprintError(f"unsupported family {family!r}; use one of {sorted(SUPPORTED_FAMILIES)}")
     generator_name = SUPPORTED_FAMILIES[family]
     spec = build_spec(params, datasheet)
+    if model:
+        missing = missing_3d_params(family, spec)
+        if missing:
+            raise FootprintError("cannot build a 3D model, missing: " + "; ".join(missing))
 
     data_dir = generator_dir / "data" / generator_name
     script_dir = generator_dir / "src" / "generators"
@@ -142,6 +193,8 @@ def generate_footprint(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="pcbai_fp_") as tmp:
+        fp_tmp = Path(tmp) / "fp"
+        mod_tmp = Path(tmp) / "3d"
         try:
             spec_file.write_text(yaml.safe_dump({part_key: spec}, sort_keys=False), encoding="utf-8")
             cmd = [
@@ -149,26 +202,47 @@ def generate_footprint(
                 "-g", generator_name,
                 "-c", f"*{spec_file.name}",
                 "-p", glob_escape(part_key),
-                "-f", tmp,
+                "-f", str(fp_tmp),
                 "-j", "1",
             ]
+            if model:
+                cmd += ["-m", str(mod_tmp)]
             proc = subprocess.run(cmd, cwd=script_dir, capture_output=True, text=True,
                                   timeout=timeout_s, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         finally:
             spec_file.unlink(missing_ok=True)
 
         log = proc.stdout + proc.stderr
-        produced = sorted(Path(tmp).rglob("*.kicad_mod"))
-        if proc.returncode != 0 or not produced:
+        produced = sorted(fp_tmp.rglob("*.kicad_mod"))
+        steps = sorted(mod_tmp.rglob("*.step")) if model else []
+        if proc.returncode != 0 or not produced or (model and not steps):
             tail = "\n".join(log.strip().splitlines()[-15:])
-            raise FootprintError(f"generator failed (exit {proc.returncode}):\n{tail}")
+            what = "3D model" if produced else "footprint"
+            hint = ""
+            if produced and proc.returncode == 0:
+                hint = (" - the generator skipped it; check the height values "
+                        "(minimum must not exceed maximum)")
+            raise FootprintError(f"generator produced no {what}{hint} (exit {proc.returncode}):\n{tail}")
+
+        models: list[Path] = []
+        for src in steps:
+            dest = out_dir / src.relative_to(mod_tmp)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            models.append(dest)
 
         files: list[Path] = []
         for src in produced:
-            dest = out_dir / src.relative_to(tmp)
+            dest = out_dir / src.relative_to(fp_tmp)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
             files.append(dest)
+            if steps:
+                # The footprint and its model share the generator's base name; the
+                # footprint may carry a suffix such as _ThermalVias.
+                step = max((m for m in steps if src.stem.startswith(m.stem)),
+                           key=lambda m: len(m.stem), default=steps[0])
+                relink_model(dest, model_prefix, step.parent.stem, step.stem)
 
     warnings = [line for line in log.splitlines() if "WARNING" in line.upper()]
-    return FootprintResult(files=files, log=log, warnings=warnings)
+    return FootprintResult(files=files, log=log, warnings=warnings, models=models)
