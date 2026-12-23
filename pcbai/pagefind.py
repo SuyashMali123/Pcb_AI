@@ -67,6 +67,7 @@ class PackageHint:
 
 
 def page_texts(pdf: Path, max_pages: int = 400) -> list[str]:
+    """Text of every page, original case (JEDEC letters E / e and pin names need it)."""
     from pypdf import PdfReader
 
     reader = PdfReader(str(pdf))
@@ -75,7 +76,7 @@ def page_texts(pdf: Path, max_pages: int = 400) -> list[str]:
         if i >= max_pages:
             break
         try:
-            texts.append((page.extract_text() or "").lower())
+            texts.append(page.extract_text() or "")
         except Exception as exc:  # old datasheets often have broken pages
             print(f"warn: {pdf.name} p.{i + 1}: {exc}", file=sys.stderr)
             texts.append("")
@@ -91,6 +92,7 @@ def _fmt(value: float) -> list[str]:
 
 
 def score_page(text: str, index: int, n_pages: int, hint: PackageHint) -> PageScore:
+    text = text.lower()
     score = 0.0
     reasons: list[str] = []
     if len(text.strip()) < 20:

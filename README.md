@@ -21,7 +21,7 @@ generator, CadQuery and `kicad-cli` turn into geometry and check.
 | 1d | Footprint: parameters -> `.kicad_mod` via KiCad's generator, checked with kicad-cli | **working** (identical to KiCad's own output for 1,085/1,085 packages) |
 | 1e | Symbol: pin table -> `.kicad_sym` (KLC layout, pin/pad cross-check) | **working** (2,457 KiCad stock pinouts rebuilt, all load in KiCad) |
 | 1f | 3D model: same parameters -> `.step` via KiCad's CadQuery scripts, checked against the courtyard | **working** (645/648 dataset packages pass; the 3 failures are errors in the upstream data) |
-| 1g | One command: datasheet PDF -> footprint + symbol + STEP, user confirms the numbers | next |
+| 1g | One command: datasheet PDF -> footprint + symbol + STEP, user confirms the numbers | **working** (rule-based extraction; accuracy below) |
 | 2 | Model B: text spec -> netlist (SKiDL), checked with `kicad-cli sch erc` | planned |
 | 3 | Placement + routing (Freerouting + rules), checked with `kicad-cli pcb drc` | planned |
 
@@ -61,10 +61,57 @@ pip install -r requirements.txt
 pip install -e "data/raw/kfg-kicad9[3d]"               # KiCad's generator (KiCad 9 format) + CadQuery for STEP
 python -m data_pipeline.collect_footprint_params       # -> data/processed/footprint_params.jsonl
 python -m data_pipeline.download_datasheets --limit 20 # try a few, then run without --limit
+python -m data_pipeline.collect_symbol_pins            # pin tables of KiCad's stock symbols (needs KiCad)
 python -m unittest -v
 ```
 
 ## Using the tools
+
+### Datasheet -> footprint + 3D model + symbol (one command)
+
+```bash
+python -m pcbai part TCA9535.pdf --name TCA9535PWR
+```
+
+It finds the package and pin count (here TSSOP-24, chosen from four packages because the
+name contains `PW`), the drawing page, the body size and pitch, every package dimension and
+the pin table, then shows them for review:
+
+```
+  dimension            min     nom     max  source    conf  evidence
+  body_size_x        4.300       -   4.500  drawing  0.84  4.5 / 4.3
+  lead_width         0.190       -   0.300  drawing  0.92  24X 0.30 0.19
+  lead_len           0.500   0.500   0.500  drawing  0.45  0.50 TYP  <-- check
+  pitch              0.650   0.650   0.650  drawing  0.70  22X 0.65
+  pins (24, table on page 4):
+    1:INT(output?)  2:A1(unspecified?)  ...  12:GND(power_in?)  ...  24:VCC(power_in?)
+```
+
+Everything is saved to `build/pcbai_lib/<name>.part.yaml`. Answer `y` to generate, or edit
+the file (wrong numbers, pin types marked `guessed`), set `confirmed: true` and run
+`python -m pcbai part --from build/pcbai_lib/<name>.part.yaml`. The output library is
+`pcbai.pretty` + `pcbai.3dshapes` + `pcbai.kicad_sym`, checked the same way as below (pins
+vs pads, 3D vs courtyard, KiCad loads all files). Give `--package`, `--pins`, `--body`,
+`--pitch` when you know them: they are used as fixed values and improve everything else.
+
+How it decides: the most similar package among ~1,100 KiCad-reviewed ones is the template
+(style settings and reference values); dimension tables (JEDEC letters) are read directly;
+drawing callouts (`3.00 ±0.10`, `0.17 – 0.27`, `1.2 MAX`, `22X 0.65`, stacked max/min) are
+assigned by closeness to the template, physical limits and repeat counts. When the body size
+is not given, every known package of that type is tried and the one the drawing confirms best
+wins. Values not found stay at the template's value and are listed in the notes.
+
+**Measured accuracy** (rule-based baseline; the trained model is meant to beat it):
+
+| | Result |
+|---|---|
+| Package dimensions, 242 KiCad packages with downloaded drawings, body + pitch given | 66% of lead/height/pad/overall values right (template alone: 54%); 76% of extracted values right |
+| Same, nothing given (pitch detected, template matched) | body x/y 62%/58%, pitch 72%, other values 60% |
+| Pin tables, 71 datasheets vs KiCad symbols | 46% of pin names right, 83% of extracted names right; 22/71 parts >=80% right |
+
+The review step is not optional decoration: about one value in four needs a correction.
+
+### Individual tools
 
 ```bash
 # Which page of this datasheet holds the package drawing?
@@ -116,6 +163,8 @@ python -m tests.roundtrip_footprints --ref <dir of KiCad reference output>   # s
 python -m tests.eval_pagefind                 # page finder vs KiCad librarians' page references
 python tests/sweep_models.py --jobs 4         # build + check a STEP model for every dataset package
 python tests/sweep_symbols.py                 # rebuild KiCad's stock symbols from pin tables, load in KiCad
+python -m tests.eval_dimextract --hints type,pins,body,pitch   # dimension extraction vs KiCad values
+python -m tests.eval_pinextract               # pin tables vs KiCad symbols (needs the sample, see file)
 ```
 
 ## Giving the assistant external data
@@ -152,6 +201,8 @@ Nothing under `data/` is committed. The scripts rebuild it.
 
 - **kicad-footprint-generator** data is GPL-3.0-or-later. The derived
   `footprint_params.jsonl` must be treated as GPL-3.0-or-later too.
+- **KiCad symbol libraries** (read from the installed KiCad by `collect_symbol_pins`) are
+  CC-BY-SA-4.0 with the KiCad library exception; `symbol_pins.jsonl` keeps that licence.
 - **Datasheets** are the manufacturers' copyright. They are downloaded for local
   processing only and are never redistributed.
 - Trained model weights will be published separately (Git LFS or Hugging Face Hub)

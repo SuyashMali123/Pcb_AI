@@ -155,6 +155,7 @@ def generate_footprint(
     timeout_s: int = 120,
     model: bool = False,
     model_prefix: str = DEFAULT_MODEL_PREFIX,
+    library: str | None = None,
 ) -> FootprintResult:
     """Run KiCad's footprint (and optionally 3D model) generator for one package and
     copy the result to out_dir.
@@ -170,6 +171,9 @@ def generate_footprint(
             dimensions.
         model: also build <Library>.3dshapes/<name>.step and point the footprint at
             it (via model_prefix). Needs height/lead data, see missing_3d_params().
+        library: write into <library>.pretty / <library>.3dshapes instead of the
+            generator's library (e.g. Package_DFN_QFN), so custom parts do not clash
+            with KiCad's stock library names.
     """
     if family not in SUPPORTED_FAMILIES:
         raise FootprintError(f"unsupported family {family!r}; use one of {sorted(SUPPORTED_FAMILIES)}")
@@ -224,16 +228,22 @@ def generate_footprint(
                         "(minimum must not exceed maximum)")
             raise FootprintError(f"generator produced no {what}{hint} (exit {proc.returncode}):\n{tail}")
 
+        def target(src: Path, base: Path, suffix: str) -> Path:
+            rel = src.relative_to(base)
+            if library:
+                rel = Path(f"{library}{suffix}") / rel.name
+            return out_dir / rel
+
         models: list[Path] = []
         for src in steps:
-            dest = out_dir / src.relative_to(mod_tmp)
+            dest = target(src, mod_tmp, ".3dshapes")
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
             models.append(dest)
 
         files: list[Path] = []
         for src in produced:
-            dest = out_dir / src.relative_to(fp_tmp)
+            dest = target(src, fp_tmp, ".pretty")
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
             files.append(dest)
@@ -242,7 +252,7 @@ def generate_footprint(
                 # footprint may carry a suffix such as _ThermalVias.
                 step = max((m for m in steps if src.stem.startswith(m.stem)),
                            key=lambda m: len(m.stem), default=steps[0])
-                relink_model(dest, model_prefix, step.parent.stem, step.stem)
+                relink_model(dest, model_prefix, library or step.parent.stem, step.stem)
 
     warnings = [line for line in log.splitlines() if "WARNING" in line.upper()]
     return FootprintResult(files=files, log=log, warnings=warnings, models=models)

@@ -13,6 +13,10 @@
     # footprint + 3D model (.step), model checked against the footprint courtyard
     python -m pcbai footprint params.json --3d
 
+    # datasheet -> footprint + 3D model + symbol, after you confirm the extracted values
+    python -m pcbai part datasheet.pdf --name TCA9535PWR [--package TSSOP --pins 24 --body 4.4x7.8 --pitch 0.65]
+    python -m pcbai part --from build/pcbai_lib/TCA9535PWR.part.yaml     # after editing the draft
+
     # pin table (CSV/JSON/YAML) -> schematic symbol, checked against the footprint
     python -m pcbai symbol pins.csv --name TPS62130 --footprint-file build/footprints/X.pretty/Y.kicad_mod
 
@@ -161,6 +165,61 @@ def cmd_symbol(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_part(args: argparse.Namespace) -> int:
+    from pcbai.packages import PackageError, safe_name
+    from pcbai.part import PartError, build_part, draft_part, load_draft, review_text, save_draft
+
+    try:
+        if args.from_draft:
+            draft_path = args.from_draft
+            draft = load_draft(draft_path)
+            out_dir = args.out or draft_path.parent
+        else:
+            if not args.pdf or not args.name:
+                sys.exit("give a datasheet PDF and --name (or --from a reviewed draft)")
+            body_x, body_y = parse_body(args.body)
+            draft = draft_part(args.pdf, args.name, package=args.package, pins=args.pins,
+                               body=(body_x, body_y) if body_x else None, pitch=args.pitch,
+                               exposed_pad=args.exposed_pad, page=args.page)
+            if args.datasheet_url:
+                draft["datasheet_url"] = args.datasheet_url
+            out_dir = args.out or Path("build/pcbai_lib")
+            draft_path = out_dir / f"{safe_name(args.name)}.part.yaml"
+            save_draft(draft, draft_path)
+    except (PartError, PackageError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print(review_text(draft))
+    print(f"\ndraft: {draft_path}")
+    confirmed = args.yes or draft.get("confirmed")
+    if not confirmed and sys.stdin.isatty():
+        answer = input("\nGenerate footprint, 3D model and symbol with these values? [y/N] ").strip().lower()
+        confirmed = answer in ("y", "yes")
+    if not confirmed:
+        print("not generated. Check the values in the draft, fix what is wrong, set 'confirmed: true' and run:\n"
+              f"  python -m pcbai part --from {draft_path}")
+        return 0
+    if not draft.get("confirmed"):
+        draft["confirmed"] = True
+        save_draft(draft, draft_path)
+
+    report = build_part(draft, out_dir, model_prefix=args.model_prefix, run_kicad_checks=not args.no_check)
+    for path in report.footprints + report.models + ([report.symbol_lib] if report.symbol_lib else []):
+        print(f"wrote {path}")
+    for line in report.checks:
+        print(f"check: {line}")
+    for w in report.warnings:
+        print(f"warning: {w}", file=sys.stderr)
+    for prob in report.problems:
+        print(f"error: {prob}", file=sys.stderr)
+    if report.ok:
+        print(f"\ndone. In KiCad add {out_dir}/pcbai.pretty (nickname 'pcbai') to the footprint libraries "
+              f"and {out_dir}/pcbai.kicad_sym to the symbol libraries; copy the folder into the project "
+              "as 'pcbai_lib' for the 3D view.")
+    return 0 if report.ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m pcbai", description="pcb-ai tools")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -202,6 +261,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--fp-filters")
     p.add_argument("--no-check", action="store_true", help="skip the kicad-cli load check")
     p.set_defaults(func=cmd_symbol)
+
+    p = sub.add_parser("part", help="datasheet PDF -> footprint + 3D model + symbol (with review)")
+    p.add_argument("pdf", type=Path, nargs="?")
+    p.add_argument("--name", help="part name for the symbol, e.g. TPS62130RGT")
+    p.add_argument("--from", dest="from_draft", type=Path, help="build from a reviewed <name>.part.yaml")
+    p.add_argument("--package", help="package type, e.g. QFN, TSSOP (detected if omitted)")
+    p.add_argument("--pins", type=int, help="number of pins, exposed pad not counted (detected if omitted)")
+    p.add_argument("--body", help="body size in mm, e.g. 4.4x7.8 (detected if omitted)")
+    p.add_argument("--pitch", type=float, help="pin pitch in mm (detected if omitted)")
+    p.add_argument("--exposed-pad", dest="exposed_pad", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--page", type=int, help="page with the package drawing (found if omitted)")
+    p.add_argument("--datasheet-url", help="URL stored in the footprint and symbol")
+    p.add_argument("--out", type=Path, help="library folder (default build/pcbai_lib)")
+    p.add_argument("--model-prefix", default=DEFAULT_MODEL_PREFIX)
+    p.add_argument("--yes", action="store_true", help="generate without asking (values still saved in the draft)")
+    p.add_argument("--no-check", action="store_true", help="skip the kicad-cli load checks")
+    p.set_defaults(func=cmd_part)
 
     args = parser.parse_args(argv)
     return args.func(args)
