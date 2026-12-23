@@ -12,6 +12,7 @@ Steps (each one checked):
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -168,6 +169,13 @@ def kicad_net_names(d: Design, sch: Path | None) -> dict[str, str]:
     return out
 
 
+def power_track_width(amps: float, rise_c: float = 10.0, oz: float = 1.0) -> float:
+    """IPC-2221 outer-layer track width (mm) for a current, rounded up to 0.05 mm, 0.3-1.0 mm."""
+    area_mil2 = (amps / (0.048 * rise_c ** 0.44)) ** (1 / 0.725)
+    width_mm = area_mil2 / (1.378 * oz) * 0.0254
+    return round(min(1.0, max(0.3, math.ceil(width_mm / 0.05 - 1e-9) * 0.05)), 2)
+
+
 def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | None = None,
               sch: Path | None = None) -> dict:
     spec = d.spec
@@ -191,11 +199,14 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         nets[n] = sorted([list(m) for m in members])
     rails = [n for n in d.rails if n != "VBUS"]
     power_nets = sorted({kn[n] for n in circ.nets if n in {"GND", "VBUS", *rails} or n.startswith("SW_")})
-    classes = {"Power": {"track": 0.5 if layers > 2 else 0.6, "clearance": fab["clearance"], "nets": power_nets}}
+    amps = max([float(r.get("current_a") or 0) for r in spec.get("power", {}).get("rails", []) or []] + [1.0])
+    classes = {"Power": {"track": power_track_width(amps), "clearance": fab["clearance"], "nets": power_nets}}
     if "USB_D+" in circ.nets:
         classes["USB"] = {"track": 0.2, "diff_gap": 0.15, "clearance": fab["clearance"],
                           "nets": [kn["USB_D+"], kn["USB_D-"]]}
     planes = {}
+    if layers == 2:     # bottom layer poured with GND, reached by vias; the top is poured after routing
+        planes["B.Cu"] = kn.get("GND", "GND")
     if layers >= 4:
         main_rail = next((r for r in rails if 3.0 <= d.rails[r] <= 3.6), rails[0] if rails else None)
         planes["In1.Cu"] = kn.get("GND", "GND")
@@ -223,6 +234,7 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         "parts": parts,
         "nets": nets,
         "planes": planes,
+        "critical_nets": sorted(kn[n] for n in circ.nets if n.startswith("SW_")),
         "edge_parts": list(constraints.get("connectors_on_edge", []) or []),
         "hot_parts": hot,
         "thermal_sensitive": sensitive,
@@ -339,7 +351,7 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
     keep: dict[str, set[str]] = {}
     for net, a, b in placed.get("route_pairs", []):
         keep.setdefault(net, set()).update({a, b})
-    strip_plane_nets(Path(plan["dsn"]), {n for k, n in plan["planes"].items() if k not in ("F.Cu", "B.Cu")}, keep)
+    strip_plane_nets(Path(plan["dsn"]), set(plan["planes"].values()), keep)
     log = route(Path(plan["dsn"]), Path(plan["ses"]), passes=passes)
     (out_dir / f"{name}_freerouting.log").write_text(log, encoding="utf-8")
     rep.routing.update(run_kicad_side("import", plan_file, out_dir, extra))

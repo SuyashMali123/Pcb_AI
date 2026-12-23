@@ -28,7 +28,7 @@ from pathlib import Path
 
 import yaml
 
-from pcbai.kicadlib import find_footprint, find_symbol, footprint_attrs
+from pcbai.kicadlib import footprint_from_filters, find_footprint, find_symbol, footprint_attrs
 from pcbai.schematic import Circuit, SchematicError, SymbolLibrary
 from pcbai.sexpr import find, find_all, walk
 
@@ -411,6 +411,12 @@ def recipe_i2c_device(d: Design, ref: str, entry: dict) -> None:
         elif re.fullmatch(r"A\d|ADDR|ADR|SA0|ADD\d", name):
             c.connect("GND", (ref, p.number))
             d.note(blk, f"{ref} {p.name} to GND (I2C address select)")
+        elif name in ("WP", "WC"):
+            c.connect("GND", (ref, p.number))
+            d.note(blk, f"{ref} {p.name} to GND: memory writable (tie to VCC to protect it)")
+        elif name in ("INT", "ALERT", "DRDY", "RDY", "INT1", "INT2", "IRQ"):
+            c.no_connect(ref, p.number)
+            d.note(blk, f"{ref} {p.name} not connected (wire it to an MCU pin via `connections:` if needed)")
         elif name in ("NC", "DNC"):
             c.no_connect(ref, p.number)
     d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
@@ -552,6 +558,14 @@ def build_circuit(spec: dict, extra_libs: list[Path] | None = None) -> Design:
             raise DesignError(f"{e.get('ref')} {e.get('mpn')}: no KiCad symbol found. Make one with "
                               f"'python -m pcbai part <datasheet.pdf> --name {e.get('mpn')}' and add "
                               "'symbol: pcbai:<name>' to the part, or give 'symbol: Library:Name'")
+        if not fp and not circ.lib().get(lib_id).props.get("Footprint"):
+            lsym = circ.lib().get(lib_id)
+            pick = footprint_from_filters(lsym.props.get("ki_fp_filters", ""), e.get("mpn", ""),
+                                          len({pn.number for pn in lsym.pins}))
+            if pick:
+                fp = pick[0]
+                d.warnings.append(f"{e['ref']} {e.get('mpn')}: footprint {fp} ({pick[1]}); "
+                                  "check it against the ordering code, or set `footprint:` in the spec")
         blk = recipe + "_" + e["ref"]
         title = {"usb_c": "USB-C input, ESD", "buck": f"{e.get('role', 'Buck')} ({e.get('mpn')})",
                  "ldo": f"{e.get('role', 'LDO')} ({e.get('mpn')})", "mcu": f"MCU ({e.get('mpn')})",

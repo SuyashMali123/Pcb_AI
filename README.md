@@ -23,7 +23,7 @@ generator, CadQuery and `kicad-cli` turn into geometry and check.
 | 1f | 3D model: same parameters -> `.step` via KiCad's CadQuery scripts, checked against the courtyard | **working** (645/648 dataset packages pass; the 3 failures are errors in the upstream data) |
 | 1g | One command: datasheet PDF -> footprint + symbol + STEP, user confirms the numbers | **working** (rule-based extraction; accuracy below) |
 | 2a | Spec (YAML) -> schematic: KiCad parts, support circuits with computed values, MCU pins from the symbol's alternate functions; checked with ERC + netlist | **working** (example board: 31 parts, ERC 0 errors / 0 warnings, KiCad netlist = intended netlist) |
-| 2b | Model B: free-text request -> spec, and recipes for parts without one | planned |
+| 2b | Free-text request -> spec: part numbers looked up in KiCad's libraries, roles from the library, board/rails/interfaces from the wording, every default announced; baseline for a later model B | **working** (rule-based; the example wording reproduces the example spec; a 2-layer logger request goes through to a clean board) |
 | 3 | Spec -> placed, routed board: rule-based placement, plane fan-out, Freerouting, KiCad DRC + schematic parity, fab outputs | **working** (example: 4 layers, 50 x 40 mm, DRC 0 errors, 0 unconnected, parity 0) |
 
 ## Minimum configuration
@@ -157,6 +157,34 @@ power/reset, STM32G0 specifics), I2C devices, SWD (Tag-Connect or 10-pin). Other
 power pins connected, a warning, and `connections:` in the spec for the rest. The schematic is
 drawn net-label style: block frames per function, short stubs with labels or power symbols.
 
+### Free-text request -> spec
+
+```bash
+python -m pcbai spec "2 layer 40x30 mm logger board, USB-C power, STM32G031K8T6, 24LC256 EEPROM on I2C, SWD debug header, 2 M2.5 mounting holes"
+```
+
+```
+# NOTE: J1: USB-C receptacle USB4105-GF-A (GCT, 16-pin, KiCad footprint)
+# NOTE: no rail given: +3V3 for the MCU
+# NOTE: U3: no regulator named for +3V3; chose AP2112K-3.3 (LDO, 0.3 A)
+# NOTE: USB-C used for power only; say 'USB data' to wire D+/D- to the MCU
+...
+parts:
+- {ref: U1, mpn: STM32G031K8T6, role: MCU}
+- {ref: U2, mpn: 24LC256, role: I2C EEPROM}
+- {ref: J1, mpn: USB4105-GF-A, role: USB-C receptacle}
+- {ref: U3, mpn: AP2112K-3.3, role: 3.3 V LDO}
+wrote designs/logger/spec.yaml
+```
+
+Part numbers are looked up in KiCad's symbol libraries and the library says what each part is
+(MCU, buck, LDO, sensor, EEPROM, USB-C). Layers, size, holes, rails and their currents, USB data,
+I2C, SWD/Tag-Connect and passive size are read from the wording. Every default it chooses is
+written as a `NOTE`, every part number it cannot use as a `TODO` (make it with `pcbai part`
+first); nothing is dropped silently. Read the spec, edit it, then run `pcbai pcb` on it. A symbol
+without a default footprint gets one from its footprint filters with the right pin count (the
+ordering code decides when it is recognisable: `-I/ST` -> TSSOP, `/P` -> DIP), shown as a warning.
+
 ### Design spec -> routed PCB
 
 ```bash
@@ -166,7 +194,7 @@ python -m pcbai pcb designs/example/spec.yaml            # about 1 minute on an 
 ```
 check: ERC 0 errors, 0 warnings; netlist matches the design
 placing and routing usb_sensor_node (4 layers, 50 x 40 mm) ...
-routing: 209 tracks, 50 vias (44 plane fan-out), 309.9 mm of track
+routing: 216 tracks, 46 vias (44 plane fan-out), 352.6 mm of track
 DRC violations: 0 errors, 0 warnings
 DRC unconnected: 0 errors, 0 warnings
 DRC parity: 0 errors, 0 warnings
@@ -177,12 +205,16 @@ outputs: 20 files in build/designs/usb_sensor_node (fab/ holds gerbers, drill, B
 The schematic is made and checked first (as above); then, in KiCad's own Python (`pcbnew`):
 
 - **board**: outline from `size_mm`, stack-up from `layers`, design rules and net classes from
-  `fab:` (JLCPCB 2/4-layer or generic); Power class (0.5 mm) for rails, switch nodes and GND, a
-  USB class for the data pair; on 4 layers In1 = GND plane, In2 = main rail plane;
+  `fab:` (JLCPCB 2/4-layer or generic); a Power class for rails, switch nodes and GND, its width
+  from the largest rail current (IPC-2221, outer layer, 1 oz, 10 °C rise: 0.35 mm at 1 A), a USB
+  class for the data pair; on 4 layers In1 = GND plane, In2 = main rail plane; on 2 layers the
+  bottom is a GND plane and the top gets a GND pour after routing;
 - **placement**: mounting holes in the corners, `connectors_on_edge` flush with the edge (rotated
   by the footprint's "PCB Edge" marker), then one cluster per block: the part with most pins in
   the middle, its passives at the pins they connect to (decoupling caps between the supply pin and
   the nearest ground pin), clusters placed by connection length, sensors kept away from regulators;
+- **critical paths first**: a buck's switch node is drawn as a short direct track from the IC's
+  SW pins to the inductor before anything else, so no via can end up in its way;
 - **plane fan-out**: every SMD pad on a plane net gets a short track and via; pads inside a
   footprint keep-out (e.g. the SHT4x) first get an escape stub; where no via fits, a short hop to
   the nearest same-net pad or via;

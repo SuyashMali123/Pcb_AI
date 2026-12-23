@@ -319,6 +319,26 @@ def cmd_pcb(args: argparse.Namespace) -> int:
     return 0 if not rep.problems else 1
 
 
+def cmd_spec(args: argparse.Namespace) -> int:
+    from pcbai.request import parse_request, to_yaml
+
+    text = " ".join(args.text) if args.text else sys.stdin.read()
+    req = parse_request(text, name=args.name)
+    out = args.out or Path("designs") / req.spec["name"] / "spec.yaml"
+    if out.exists() and not args.force:
+        print(f"error: {out} exists (use --force to overwrite, or --out)", file=sys.stderr)
+        return 1
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(to_yaml(req), encoding="utf-8")
+    print(to_yaml(req))
+    print(f"wrote {out}")
+    if req.unknown:
+        print(f"{len(req.unknown)} item(s) need you first (TODO lines above)")
+        return 1
+    print(f"next: review it, then  python -m pcbai pcb {out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m pcbai", description="pcb-ai tools")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -386,6 +406,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lib", action="append", default=[], help="extra .kicad_sym library (repeatable)")
     p.add_argument("--no-check", action="store_true", help="skip ERC and the netlist comparison")
     p.set_defaults(func=cmd_schematic)
+
+    p = sub.add_parser("spec", help="free-text request -> design spec (YAML) to review")
+    p.add_argument("text", nargs="*", help='e.g. "4 layer 50x40 mm board with STM32G0B1CBT6 ..." (or stdin)')
+    p.add_argument("--name", help="design name (default: from the text)")
+    p.add_argument("--out", type=Path, help="default designs/<name>/spec.yaml")
+    p.add_argument("--force", action="store_true", help="overwrite an existing spec")
+    p.set_defaults(func=cmd_spec)
 
     p = sub.add_parser("pcb", help="design spec (YAML) -> schematic -> placed, routed, DRC-checked board")
     p.add_argument("spec", type=Path, help="e.g. designs/example/spec.yaml")

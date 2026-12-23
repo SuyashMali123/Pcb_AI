@@ -270,10 +270,19 @@ class Placer:
             members.append(r)
         if absolute:
             return
-        # place the whole cluster on the board
-        self.drop_cluster(members)
+        # place the whole cluster on the board; if it does not fit as one group, place the
+        # anchor alone and then its parts one by one around it in the space that is left
+        if self.drop_cluster(members, CLUSTER_GAP) or self.drop_cluster(members, SPACING):
+            return
+        for r in members[1:]:
+            q = self.parts[r]
+            q.x, q.y, q.rot = 0.0, 0.0, 0
+        if not self.drop_cluster([anchor], SPACING):
+            raise SystemExit(f"no room for {anchor} ({a.box()[2] - a.box()[0]:.1f} x "
+                             f"{a.box()[3] - a.box()[1]:.1f} mm); make the board larger")
+        self.cluster(block_refs)
 
-    def drop_cluster(self, members: list[str]) -> None:
+    def drop_cluster(self, members: list[str], gap: float = CLUSTER_GAP) -> bool:
         boxes = [self.parts[r].box() for r in members]
         bx0 = min(b[0] for b in boxes)
         by0 = min(b[1] for b in boxes)
@@ -297,7 +306,7 @@ class Placer:
         for ox in xs:
             for oy in ys:
                 moved = [(b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy) for b in boxes]
-                if any(overlaps(m, o, CLUSTER_GAP) for m in moved for o in self.obstacles):
+                if any(overlaps(m, o, gap) for m in moved for o in self.obstacles):
                     continue
                 cx, cy = cx_mid + ox, cy_mid + oy
                 cost = sum(w * math.hypot(cx - lx, cy - ly) for lx, ly, w in links)
@@ -308,12 +317,12 @@ class Placer:
                 if best is None or cost < best[0]:
                     best = (cost, ox, oy)
         if best is None:
-            raise SystemExit("cluster does not fit: " + ", ".join(members) +
-                             f" ({bx1 - bx0:.1f} x {by1 - by0:.1f} mm); make the board larger")
+            return False
         _c, ox, oy = best
         for r in members:
             p = self.parts[r]
             self.commit(p, p.x + ox, p.y + oy, p.rot)
+        return True
 
 
 # ----------------------------------------------------------------------------- board setup
@@ -446,6 +455,88 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
     segs_n: list[tuple[float, float, float, float, float, str]] = []
     segs: list[tuple[float, float, float, float, float]] = []   # ax, ay, bx, by, half width
     done, failed = 0, []
+
+    def add_track(net: str, ax, ay, bx, by, tw):
+        t = pcbnew.PCB_TRACK(board)
+        t.SetStart(pcbnew.VECTOR2I(MM(ax), MM(ay)))
+        t.SetEnd(pcbnew.VECTOR2I(MM(bx), MM(by)))
+        t.SetWidth(MM(tw))
+        t.SetLayer(pcbnew.F_Cu)
+        t.SetNet(nets[net])
+        t.SetLocked(True)
+        board.Add(t)
+        segs.append((ax, ay, bx, by, tw / 2))
+        segs_n.append((ax, ay, bx, by, tw / 2, net))
+        joins.append({"net": net, "a": [ax, ay], "b": [bx, by], "w": tw})
+
+    def path_clear(net: str, pts, widths) -> bool:
+        for (ax, ay), (bx, by), tw in zip(pts, pts[1:], widths):
+            if seg_in_rule_area(ax, ay, bx, by, tw / 2):
+                return False
+            for o, ofp, ob in pads:
+                if o.GetNetname() != net and _box_seg_dist(ob, ax, ay, bx, by) < tw / 2 + clr:
+                    return False
+            for a_, b_, c_, d_, hw, n_ in segs_n:
+                if n_ != net and min(_seg_point_dist(ax, ay, bx, by, a_, b_), _seg_point_dist(ax, ay, bx, by, c_, d_),
+                                     _seg_point_dist(a_, b_, c_, d_, ax, ay),
+                                     _seg_point_dist(a_, b_, c_, d_, bx, by)) < hw + tw / 2 + clr:
+                    return False
+        return True
+
+    # critical power paths first (buck switch node -> inductor): short, wide and direct, drawn
+    # before any via so nothing can sit in their way
+    pw = rules["classes"].get("Power", {}).get("track", rules["track"])
+    for net in plan.get("critical_nets", []):
+        members = [(pd, fp, pb) for pd, fp, pb in pads if pd.GetNetname() == net and pd.IsOnLayer(pcbnew.F_Cu)]
+        by_fp: dict[str, list] = {}
+        for m in members:
+            by_fp.setdefault(m[1].GetReference(), []).append(m)
+        if len(by_fp) < 2:
+            continue
+        ic_ref = max(by_fp, key=lambda r: (len(by_fp[r]), by_fp[r][0][1].Pads().__len__()))
+        ic = sorted(by_fp[ic_ref], key=lambda m: (mm(m[0].GetPosition().x), mm(m[0].GetPosition().y)))
+        short = min(min(pb[2] - pb[0], pb[3] - pb[1]) for _pd, _fp, pb in ic)
+        for (p1, _f1, _b1), (p2, _f2, _b2) in zip(ic, ic[1:]):       # join the IC's pins of this net
+            a = (mm(p1.GetPosition().x), mm(p1.GetPosition().y))
+            b = (mm(p2.GetPosition().x), mm(p2.GetPosition().y))
+            if math.hypot(b[0] - a[0], b[1] - a[1]) < 1.6 and path_clear(net, [a, b], [short]):
+                add_track(net, a[0], a[1], b[0], b[1], short)
+        fcx, fcy = mm(ic[0][1].GetPosition().x), mm(ic[0][1].GetPosition().y)
+        for ref, tgt in by_fp.items():
+            if ref == ic_ref:
+                continue
+            tpad, _tfp, tb = tgt[0]
+            best = None
+            for ipad, _ifp, ib in ic:
+                px, py = mm(ipad.GetPosition().x), mm(ipad.GetPosition().y)
+                dx, dy = px - fcx, py - fcy                  # out of the IC, along the pin
+                if abs(dx) >= abs(dy):
+                    ux, uy = (1.0 if dx > 0 else -1.0), 0.0
+                    reach = (ib[2] - px if ux > 0 else px - ib[0])
+                else:
+                    ux, uy = 0.0, (1.0 if dy > 0 else -1.0)
+                    reach = (ib[3] - py if uy > 0 else py - ib[1])
+                for extra in (0.3, 0.6, 1.0):
+                    ex, ey = px + ux * (reach + extra), py + uy * (reach + extra)
+                    tx = min(max(ex, tb[0] + 0.2), tb[2] - 0.2)
+                    ty = min(max(ey, tb[1] + 0.2), tb[3] - 0.2)
+                    for pts in ([(px, py), (ex, ey), (tx, ty)], [(px, py), (ex, ey), (ex, ty), (tx, ty)],
+                                [(px, py), (ex, ey), (tx, ey), (tx, ty)]):
+                        pts = [q for i, q in enumerate(pts) if i == 0 or math.hypot(q[0] - pts[i - 1][0], q[1] - pts[i - 1][1]) > 1e-6]
+                        widths = [short] + [pw] * (len(pts) - 2)
+                        length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+                        if (best is None or length < best[0]) and path_clear(net, pts, widths):
+                            best = (length, pts, widths)
+            if best is None:
+                continue
+            _l, pts, widths = best
+            centre = (mm(tpad.GetPosition().x), mm(tpad.GetPosition().y))
+            if math.hypot(pts[-1][0] - centre[0], pts[-1][1] - centre[1]) > 1e-6:
+                pts = pts + [centre]          # end at the pad centre: the router then sees the net as done
+                widths = widths + [widths[-1]]
+            for (ax, ay), (bx, by), tw in zip(pts, pts[1:], widths):
+                add_track(net, ax, ay, bx, by, tw)
+
     # escape stubs: pads boxed in by their footprint's keepout get a short track straight out of it
     stub_end: dict[int, tuple[float, float]] = {}
     for fp in board.GetFootprints():
@@ -562,6 +653,9 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             for dist, (ox, oy), o in targets_j:
                 if dist > 3.0:
                     continue
+                if dist < 1e-3:          # a coincident same-net pad (USB-C A1/B12): already joined
+                    joined = True
+                    break
                 if all(_box_seg_dist(ob2, px, py, ox, oy) >= tw / 2 + clr
                        for o2, ofp2, ob2 in pads if o2 is not pad and o2 is not o and o2.GetNetname() != net) \
                         and not seg_in_rule_area(px, py, ox, oy, tw / 2) \
@@ -713,6 +807,46 @@ def trim_track_ends(board) -> int:
     return fixed
 
 
+def remove_dangling(board) -> int:
+    """Delete unlocked tracks with an end that touches nothing (router leftovers), repeatedly,
+    since removing one can leave its neighbour dangling."""
+    removed = 0
+    for _round in range(20):
+        board.BuildConnectivity()
+        pads = [p for fp in board.GetFootprints() for p in fp.Pads()]
+        items = list(board.GetTracks())
+        vias = [v for v in items if isinstance(v, pcbnew.PCB_VIA)]
+        tracks = [t for t in items if not isinstance(t, pcbnew.PCB_VIA)]
+        zones = [z for z in board.Zones() if not z.GetIsRuleArea()]
+        gone = []
+        for t in tracks:
+            if t.IsLocked():
+                continue
+            if t.GetStart() == t.GetEnd():          # zero length
+                gone.append(t)
+                continue
+            for e in (t.GetStart(), t.GetEnd()):
+                net, layer = t.GetNetCode(), t.GetLayer()
+                if any(p.GetNetCode() == net and p.IsOnLayer(layer) and p.HitTest(e) for p in pads):
+                    continue
+                if any(v.GetNetCode() == net and v.HitTest(e) for v in vias):
+                    continue
+                if any(o is not t and o.GetNetCode() == net and o.GetLayer() == layer and o.GetStart() != o.GetEnd()
+                       and o.HitTest(e, 1000) for o in tracks):
+                    continue
+                if any(z.GetNetCode() == net and z.IsOnLayer(layer) and z.HitTestFilledArea(layer, e) for z in zones):
+                    continue
+                gone.append(t)
+                break
+        if not gone:
+            break
+        for t in gone:
+            board.Remove(t)
+            _KEEP.append(t)
+        removed += len(gone)
+    return removed
+
+
 def place(plan: dict) -> None:
     if os.path.exists(plan["pcb"]):
         os.remove(plan["pcb"])
@@ -757,13 +891,16 @@ def place(plan: dict) -> None:
     pending = [b for b in blocks if b not in order]
     for b in order:
         pl.cluster(blocks[b])
+    if pending:  # the biggest block first (usually the MCU): it is the hardest to fit later
+        pending.sort(key=lambda b: -sum(parts[r].n_pads for r in blocks[b]))
+        pl.cluster(blocks[pending.pop(0)])
     while pending:  # next: the block with most connections to what is placed
         def score(b):
             n = 0
             for r in blocks[b]:
                 for net in pl.nets_of(r) - GROUND:
                     n += sum(1 for o in pl.net_parts.get(net, ()) if parts[o].placed)
-            return -n
+            return (-n, -sum(parts[r].n_pads for r in blocks[b]))
         pending.sort(key=score)
         b = pending.pop(0)
         pl.cluster(blocks[b])
@@ -782,8 +919,8 @@ def place(plan: dict) -> None:
         if layer_name not in ("F.Cu", "B.Cu"):
             board.SetLayerType(layer, pcbnew.LT_POWER)
         add_zone(board, layer, nets[net], plan, priority=0)
-    fan = fanout(board, plan, nets, set(plan.get("planes", {}).values()) - {None}) if any(
-        k not in ("F.Cu", "B.Cu") for k in plan.get("planes", {})) else {}
+    fan = fanout(board, plan, nets, set(plan.get("planes", {}).values()) - {None}) \
+        if plan.get("planes") or plan.get("critical_nets") else {}
     out = plan["pcb"]
     board.BuildConnectivity()
     pcbnew.SaveBoard(out, board)
@@ -902,7 +1039,12 @@ def do_import(plan: dict) -> None:
             raise SystemExit("SES import failed")
     reapply_fanout(board, plan)
     trimmed = trim_track_ends(board)
+    dangling = remove_dangling(board)
     hidden = tidy_silk(board, plan)
+    if int(plan["board"].get("layers", 2)) == 2 and plan.get("planes", {}).get("B.Cu"):
+        gnd = board.FindNet(plan["planes"]["B.Cu"])
+        if gnd is not None:     # top-side GND pour around the routed tracks
+            add_zone(board, pcbnew.F_Cu, gnd, plan, priority=0)
     filler = pcbnew.ZONE_FILLER(board)
     filler.Fill(board.Zones())
     board.BuildConnectivity()
@@ -915,7 +1057,7 @@ def do_import(plan: dict) -> None:
         if not isinstance(t, pcbnew.PCB_VIA):
             per_net[t.GetNetname()] = per_net.get(t.GetNetname(), 0.0) + mm(t.GetLength())
     print(json.dumps({"tracks": len(tracks) - len(vias), "vias": len(vias), "length_mm": round(length, 1),
-                      "hidden_refs": hidden, "trimmed_ends": trimmed,
+                      "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
 
 

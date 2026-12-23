@@ -63,6 +63,34 @@ def find_footprint(text: str) -> list[str]:
     return sorted(hits, key=lambda k: (len(k), k))
 
 
+# ordering-code package letters (Microchip "-I/SN", TI "DBV" ...) -> footprint name fragment
+PACKAGE_CODES = [(r"/SN$|/SM$|-SN$", "SOIC"), (r"/ST$|/ST14$|PW$|PWR$", "TSSOP"), (r"/MS$|DGK", "MSOP"),
+                 (r"/P$|/PG$", "DIP"), (r"/OT$|DBV", "SOT"), (r"/MC$|/MNY$|/MUY$", "DFN")]
+
+
+def footprint_from_filters(filters: str, mpn: str = "", pins: int | None = None) -> tuple[str, str] | None:
+    """Choose a footprint for a symbol without one from its footprint filters: the package named by
+    the part number's ordering code if recognisable, otherwise the first surface-mount filter
+    (SOIC before DIP). -> (footprint id, reason), or None."""
+    pats = filters.split()
+    if not pats:
+        return None
+    idx = footprint_index()
+    want = next((frag for rx, frag in PACKAGE_CODES if re.search(rx, mpn.upper())), None)
+    order = sorted(pats, key=lambda f: (want is None or want.lower() not in f.lower(),
+                                        bool(re.search(r"DIP|THT|TO.?92|Horizontal|Vertical", f, re.I))))
+    for pat in order:
+        hits = [k for k in idx if fnmatch.fnmatch(k.split(":", 1)[1].lower(), pat.lower())
+                and not re.search(r"handsolder|thermalvias|socket|lockingtab|clearance", k, re.I)
+                and (pins is None or re.search(rf"-{pins}(?:-\d+EP)?(?:[_-]|$)", k.split(":", 1)[1]))]
+        if hits:
+            best = sorted(hits, key=lambda k: (len(k), k))[0]
+            why = f"ordering code -> {want}" if want and want.lower() in pat.lower() else \
+                  "first surface-mount package in the symbol's footprint filters"
+            return best, why
+    return None
+
+
 def footprint_path(fp_id: str) -> Path:
     idx = footprint_index()
     if fp_id not in idx:
