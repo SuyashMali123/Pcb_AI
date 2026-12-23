@@ -29,6 +29,7 @@ params.json format:
 from __future__ import annotations
 
 import argparse
+import os
 import textwrap
 import json
 import sys
@@ -179,9 +180,13 @@ def cmd_part(args: argparse.Namespace) -> int:
             if not args.pdf or not args.name:
                 sys.exit("give a datasheet PDF and --name (or --from a reviewed draft)")
             body_x, body_y = parse_body(args.body)
+            model = None
+            if args.model or os.environ.get("PCBAI_MODEL"):
+                from pcbai.llm import LocalModel
+                model = LocalModel(args.model) if args.model else LocalModel.from_env()
             draft = draft_part(args.pdf, args.name, package=args.package, pins=args.pins,
                                body=(body_x, body_y) if body_x else None, pitch=args.pitch,
-                               exposed_pad=args.exposed_pad, page=args.page)
+                               exposed_pad=args.exposed_pad, page=args.page, model=model)
             if args.datasheet_url:
                 draft["datasheet_url"] = args.datasheet_url
             out_dir = args.out or Path("build/pcbai_lib")
@@ -369,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--datasheet-url", help="URL stored in the footprint and symbol")
     p.add_argument("--out", type=Path, help="library folder (default build/pcbai_lib)")
     p.add_argument("--model-prefix", default=DEFAULT_MODEL_PREFIX)
+    p.add_argument("--model", help="model A for a second reading: .gguf path, http://host:port (llama-server) "
+                                   "or ollama:<name>; default $PCBAI_MODEL, none if unset")
     p.add_argument("--yes", action="store_true", help="generate without asking (values still saved in the draft)")
     p.add_argument("--no-check", action="store_true", help="skip the kicad-cli load checks")
     p.set_defaults(func=cmd_part)

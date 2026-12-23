@@ -2,6 +2,8 @@
 # (much of the source data is GPL-3.0 or has per-vendor terms).
 data/raw/
 data/processed/
+data/training/
+*.jsonl.gz
 *.pdf
 
 # Trained models and checkpoints: published via Git LFS / Hugging Face Hub instead
@@ -10,6 +12,9 @@ models/
 *.safetensors
 *.bin
 checkpoints/
+model-a*/
+llama.cpp/
+Pcb_AI/
 
 # Python
 .venv/

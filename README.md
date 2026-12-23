@@ -17,7 +17,7 @@ generator, CadQuery and `kicad-cli` turn into geometry and check.
 | 1a | Dataset: datasheet URL -> package dimensions (from kicad-footprint-generator) | **working** |
 | 1b | Datasheet PDF download + package-page finder | **working** (79% of URLs downloaded; finder: right page in top 3 for 69%) |
 | RAG | Local knowledge index (`knowledge/` -> SQLite FTS5/BM25, cites file + page) | **working** |
-| 1c | Fine-tune model A: datasheet pages -> package parameter JSON | planned |
+| 1c | Model A: datasheet page text -> dimensions / pin table JSON. Training-set builder (real pages + synthetic tables), Kaggle QLoRA notebook, local CPU inference merged into `part` | **ready to train** (notebook tested end to end on CPU; the training run on Kaggle is yours, see `training/README.md`) |
 | 1d | Footprint: parameters -> `.kicad_mod` via KiCad's generator, checked with kicad-cli | **working** (identical to KiCad's own output for 1,085/1,085 packages) |
 | 1e | Symbol: pin table -> `.kicad_sym` (KLC layout, pin/pad cross-check) | **working** (2,457 KiCad stock pinouts rebuilt, all load in KiCad) |
 | 1f | 3D model: same parameters -> `.step` via KiCad's CadQuery scripts, checked against the courtyard | **working** (645/648 dataset packages pass; the 3 failures are errors in the upstream data) |
@@ -46,8 +46,8 @@ rag/             local knowledge index: ingest + search (python -m rag)
 knowledge/       YOUR reference documents (git-ignored; see knowledge/README.md)
 designs/         per-board inputs: spec.yaml, datasheets, mechanical (example/ tracked)
 pcbai/           the tools: footprint, symbol, STEP, schematic, PCB placement + routing, checks
-training/        Kaggle/Colab fine-tuning notebooks (phase 1c)
-inference/       local model serving + ERC/DRC check loop
+training/        model A: Kaggle/Colab QLoRA notebook (phase 1c)
+inference/       running model A on the PC (llama.cpp / Ollama)
 tests/           unit tests (python -m unittest -v)
 data/            created by the scripts, never committed (see below)
 ```
@@ -65,6 +65,18 @@ python -m data_pipeline.download_datasheets --limit 20 # try a few, then run wit
 python -m data_pipeline.collect_symbol_pins            # pin tables of KiCad's stock symbols (needs KiCad)
 python -m unittest -v
 ```
+
+## Model A (phase 1c)
+
+```bash
+python -m data_pipeline.select_pin_train && \
+python -m data_pipeline.download_datasheets --params data/processed/pin_train_sample.jsonl
+python -m data_pipeline.build_training_set        # -> data/training/ (private: contains datasheet text)
+# train: upload data/training to a PRIVATE Kaggle dataset, run training/model_a_qlora.ipynb on a T4
+# use:   PCBAI_MODEL=build/model-a/model-a.q8_0.gguf python -m pcbai part datasheet.pdf --name X
+```
+
+Details in `training/README.md` (data, notebook) and `inference/README.md` (llama.cpp, Ollama).
 
 ## Using the tools
 

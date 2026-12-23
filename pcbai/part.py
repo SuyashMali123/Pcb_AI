@@ -19,12 +19,12 @@ from typing import Any
 
 import yaml
 
-from pcbai.dimextract import Dim, Extracted, detect_body_and_pitch, extract_dimensions
+from pcbai.dimextract import Dim, Extracted, detect_body_and_pitch, extract_dimensions, plausible
 from pcbai.footprint import DEFAULT_MODEL_PREFIX, FootprintError, generate_footprint, missing_3d_params
-from pcbai.packages import PackageError, build_params, choose_template, family_for, match_template, safe_name
+from pcbai.packages import DIM_KEYS, PackageError, build_params, choose_template, family_for, match_template, safe_name
 from pcbai.pagefind import PACKAGE_RE, PackageHint, page_texts, score_page
-from pcbai.pinextract import extract_pin_table
-from pcbai.symbol import Pin, SymbolError, SymbolSpec, check_symbol_footprint, check_symbol_node, make_symbol, write_library
+from pcbai.pinextract import extract_pin_table, page_score
+from pcbai.symbol import Pin, SymbolError, natural_key, normalize_type, SymbolSpec, check_symbol_footprint, check_symbol_node, make_symbol, write_library
 
 LIBRARY = "pcbai"
 DRAFT_VERSION = 1
@@ -79,10 +79,49 @@ def _dim_entry(e: Extracted) -> dict[str, Any]:
     return {**e.value.as_dict(), "source": e.source, "evidence": e.text, "confidence": e.confidence}
 
 
+def _close(a: float, b: float) -> bool:
+    return abs(a - b) <= max(0.03, 0.03 * abs(b))
+
+
+def _sane(key: str, d: Dim, family: str, size: dict[str, float]) -> bool:
+    vals = [v for v in (d.min, d.nom, d.max) if v is not None]
+    if not vals or vals != sorted(vals):
+        return False
+    return all(plausible(key, v, family, size) for v in vals)
+
+
+def merge_model_dims(ex_dims: dict[str, Extracted], model_dims: dict[str, dict], keys: list[str],
+                     given: set[str], family: str = "gullwing") -> list[str]:
+    """Combine the rule-based reading with model A's. Agreement raises confidence; the model's value
+    replaces template / low-confidence values if it passes the same sanity checks as rule values
+    (min <= nom <= max, physical limits for the body size and pitch); a confident rule value that
+    disagrees is kept and the model's value noted for the reviewer. Values the user gave are never
+    touched."""
+    notes = []
+    size = {k: ex_dims[k].value.center for k in ("body_size_x", "body_size_y", "pitch") if k in ex_dims}
+    for key in keys:
+        m = model_dims.get(key)
+        if not m or key in given:
+            continue
+        md = Dim(m.get("min"), m.get("nom"), m.get("max"))
+        cur = ex_dims.get(key)
+        if not _sane(key, md, family, size):
+            notes.append(f"{key}: model A's reading {md.as_dict()} failed the sanity checks, ignored")
+            continue
+        if cur is not None and _close(cur.value.center, md.center):
+            ex_dims[key] = Extracted(cur.value, cur.source, cur.text + " (model agrees)", max(cur.confidence, 0.9))
+        elif cur is None or cur.source in ("template", "detected") or cur.confidence < 0.5:
+            ex_dims[key] = Extracted(md, "model", "model A reading of the drawing page", 0.6)
+        else:
+            notes.append(f"{key}: model A reads {md.center:g} mm, kept {cur.value.center:g} from the {cur.source}")
+    return notes
+
+
 def draft_part(pdf: Path, name: str, package: str | None = None, pins: int | None = None,
                body: tuple[float, float] | None = None, pitch: float | None = None,
-               exposed_pad: bool | None = None, page: int | None = None) -> dict[str, Any]:
-    """Read a datasheet and propose every value for review."""
+               exposed_pad: bool | None = None, page: int | None = None, model=None) -> dict[str, Any]:
+    """Read a datasheet and propose every value for review. `model` (pcbai.llm.LocalModel), if
+    given, reads the drawing page and pin table too; its answers are merged with the rules'."""
     pages = page_texts(pdf)
     if not any(p.strip() for p in pages):
         raise PartError(f"{pdf} has no extractable text (scanned PDF?); enter values by hand")
@@ -133,6 +172,14 @@ def draft_part(pdf: Path, name: str, package: str | None = None, pins: int | Non
         e = ex.dims.get(key)
         if e is not None and e.source == "hint" and not given["pitch" if key == "pitch" else "body"]:
             ex.dims[key] = Extracted(e.value, "detected", e.text.replace("given", "detected in text"), 0.7)
+    if model is not None:
+        given_keys = ({"pitch"} if given["pitch"] else set()) | ({"body_size_x", "body_size_y"} if given["body"] else set())
+        try:
+            mdims = model.dimensions(pages[page - 1], package, pins, DIM_KEYS[family])
+            notes += merge_model_dims(ex.dims, mdims, DIM_KEYS[family], given_keys, family)
+            notes.append(f"model A read {len(mdims)} dimensions from page {page}")
+        except Exception as exc:  # noqa: BLE001 - the rules' reading stands on its own
+            notes.append(f"model A failed on the drawing page: {exc}")
     if family == "no_lead" and not exposed_pad:
         ex.dims.pop("EP_size_x", None)
         ex.dims.pop("EP_size_y", None)
@@ -144,6 +191,8 @@ def draft_part(pdf: Path, name: str, package: str | None = None, pins: int | Non
 
     table = extract_pin_table(pages, expected_pins=pins, has_ep=bool(exposed_pad and family == "no_lead"))
     notes += [f"pins: {n}" for n in table.notes]
+    if model is not None:
+        notes += model_pin_table(model, pages, table, name, pins, package)
 
     dims_review = {k: _dim_entry(v) for k, v in sorted(ex.dims.items())}
     for k in params:
@@ -165,6 +214,26 @@ def draft_part(pdf: Path, name: str, package: str | None = None, pins: int | Non
         "notes": notes,
         "confirmed": False,
     }
+
+
+def model_pin_table(model, pages: list[str], table, name: str, pins: int, package: str) -> list[str]:
+    """Ask model A for the pin table; use it where the rules found fewer pins than the package has."""
+    found = sum(1 for p in table.pins if p.number.isdigit() and 1 <= int(p.number) <= pins)
+    if found >= pins:
+        return []
+    i = (table.page - 1) if table.page else max(range(len(pages)), key=lambda k: page_score(pages[k]))
+    text = pages[i] + ("\n" + pages[i + 1] if i + 1 < len(pages) else "")
+    try:
+        got = model.pin_table(text, name, pins, package)
+    except Exception as exc:  # noqa: BLE001
+        return [f"pins: model A failed: {exc}"]
+    numbered = [(n, nm) for n, nm in got if n.isdigit() and 1 <= int(n) <= pins]
+    if len(numbered) <= found:
+        return [f"pins: model A found {len(numbered)} pins, kept the rules' {found}"]
+    have = {p.number for p in table.pins}
+    extra = [Pin(n, nm, normalize_type(None, nm)[0], inferred_type=True) for n, nm in numbered if n not in have]
+    table.pins = sorted(table.pins + extra, key=lambda p: natural_key(p.number))
+    return [f"pins: {len(extra)} pins added from model A (page {i + 1}); check their names and types"]
 
 
 def save_draft(draft: dict, path: Path) -> None:

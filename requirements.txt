@@ -4,3 +4,5 @@ requests>=2.31
 pypdf>=4.0
 # Footprint generation also needs KiCad's generator, fetched by data_pipeline/fetch_sources.sh:
 #   pip install -e "data/raw/kfg-kicad9[3d]"   (footprints + CadQuery for STEP models)
+# Optional, to run model A in-process on the CPU (or use llama-server / Ollama instead):
+#   pip install llama-cpp-python
