@@ -84,6 +84,19 @@ def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list
         out.append(("Return path: signals over an unbroken plane", WARN if bad else PASS,
                     "all signal tracks" if not bad else
                     "; ".join(f"{b['net'].split('/')[-1]} {b['gap_mm']} mm" for b in bad)))
+    fixed = r.get("repaired", [])
+    if fixed:
+        ok = [f for f in fixed if f["ok"]]
+        out.append(("Connections the autorouter left open", PASS if len(ok) == len(fixed) else WARN,
+                    f"{len(ok)} of {len(fixed)} finished by the repair router ("
+                    + ", ".join(sorted({f['net'].split('/')[-1] for f in fixed})) + ")"))
+    lay = r.get("layout", [])
+    if lay:
+        bad = [i for i in lay if not i["ok"]]
+        kinds = sorted({i["kind"].replace("_", " ") for i in lay})
+        out.append(("Placement: " + ", ".join(kinds), WARN if bad else PASS,
+                    f"{len(lay)} distances within limits" if not bad else
+                    "; ".join(f"{i['ref']} {i['dist_mm']} mm from {i['target']} (max {i['limit_mm']})" for i in bad)))
     missing = _supply_pins_without_cap(d)
     out.append(("Decoupling: a capacitor on every IC supply", WARN if missing else PASS,
                 "every IC supply rail has one in its block" if not missing else "; ".join(missing)))

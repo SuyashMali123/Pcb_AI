@@ -23,6 +23,8 @@ import sys
 
 import pcbnew
 
+import layout_check
+
 # KiCad's SWIG objects removed from a board must not be freed by Python (double free in some
 # builds): keep them referenced, no cyclic GC, and leave with os._exit after saving.
 gc.disable()
@@ -119,6 +121,7 @@ class Placer:
         self.parts, self.pad_net = parts, pad_net
         self.plan = plan
         self.obstacles: list[tuple[float, float, float, float]] = []
+        self.farads = {q["ref"]: layout_check.farads(q.get("value", "")) or 0.0 for q in plan.get("parts", [])}
         self.net_parts: dict[str, set[str]] = {}
         for (ref, _num), net in pad_net.items():
             self.net_parts.setdefault(net, set()).add(ref)
@@ -195,9 +198,10 @@ class Placer:
                 elif any(overlaps(box, o) for o in (local or [])):
                     continue
                 cost = 0.0
-                for (tx, ty), num in targets:
+                for t in targets:
+                    (tx, ty), num = t[0], t[1]
                     px, py = p.pad(num, x, y, rot)
-                    cost += math.hypot(px - tx, py - ty)
+                    cost += (t[2] if len(t) > 2 else 1.0) * math.hypot(px - tx, py - ty)
                 cost += 0.05 * (rot % 180 != 0)
                 if best is None or cost < best[0]:
                     best = (cost, x, y, rot)
@@ -221,9 +225,24 @@ class Placer:
                 a_nets.setdefault(net, []).append(num)
         rest = [r for r in refs if r != anchor and not self.parts[r].placed]
 
+        supply = set(self.plan.get("supply_pins", {}).get(anchor, []))
+        supply_nets = {self.pad_net.get((anchor, q)) for q in supply} - {None}
+
         def link(r):
-            shared = (self.nets_of(r) & set(a_nets)) - GROUND
-            return (-len(shared), r)
+            # placement order = priority for the best spots: small decoupling capacitors on the
+            # anchor's supply pins (a switching regulator's input capacitors among them) first,
+            # then the inductor on its switch node, then bulk capacitors, then the rest
+            nets = self.nets_of(r)
+            shared = (nets & set(a_nets)) - GROUND
+            two = len(self.parts[r].geo[0][1]) == 2
+            f = self.farads.get(r, 0.0)
+            if r.startswith("C") and two and nets & GROUND and shared & supply_nets:
+                return (0 if f <= 1.0e-6 or a.block.startswith("buck_") else 3, f, r)
+            if r.startswith("L") and any(n.split("/")[-1].startswith("SW_") for n in shared):
+                return (1, 0.0, r)
+            if r.startswith("R") and any(n.split("/")[-1].startswith("FB_") for n in shared):
+                return (2, 0.0, r)
+            return (4, -len(shared), r)
         for r in sorted(rest, key=link):
             p = self.parts[r]
             targets = []
@@ -233,9 +252,14 @@ class Placer:
                     continue
                 if net in a_nets and net not in GROUND:
                     pads = a_nets[net]
+                    decap = r.startswith("C") and len(p.geo[0][1]) == 2 and self.nets_of(r) & GROUND
+                    if decap and any(q in supply for q in pads):
+                        pads = [q for q in pads if q in supply]      # at a supply pin, not EN/sense
                     apad = min(pads, key=lambda q: assigned.get(q, 0))
                     assigned[apad] = assigned.get(apad, 0) + 1
-                    targets.append((a.pad(apad), num))
+                    bn = net.split("/")[-1]
+                    weight = 3.0 if bn.startswith(("SW_", "FB_")) else 2.0 if decap else 1.0
+                    targets.append((a.pad(apad), num, weight))
                     # a two-pin part between this pin and ground (decoupling): its ground pad
                     # goes to the anchor's nearest ground pin
                     if len(p.geo[0][1]) == 2:
@@ -245,7 +269,7 @@ class Placer:
                             sx, sy = a.pad(apad)
                             g = min(a_nets[gnet], key=lambda q: math.hypot(a.pad(q)[0] - sx, a.pad(q)[1] - sy))
                             if math.hypot(a.pad(g)[0] - sx, a.pad(g)[1] - sy) < 4.0:
-                                targets.append((a.pad(g), other))
+                                targets.append((a.pad(g), other, 1.0))
                 else:  # nets to other members of the block
                     others = [m for m in members if m != anchor and any(
                         self.pad_net.get((m, q)) == net for q in self.parts[m].geo[self.parts[m].rot][1])]
@@ -1208,6 +1232,11 @@ def do_import(plan: dict) -> None:
     trimmed = trim_track_ends(board)
     dangling = remove_dangling(board)
     widened = widen_power_tracks(board, plan)
+    import repair
+    board.BuildConnectivity()
+    netmap = {n: board.FindNet(n) for n in {t.GetNetname() for t in board.GetTracks()}
+              | {q.GetNetname() for fp in board.GetFootprints() for q in fp.Pads()} if n}
+    repaired = repair.repair(board, plan, netmap, _KEEP)
     hidden = tidy_silk(board, plan)
     import emi
     gnd = board.FindNet(plan.get("gnd_net", "GND"))
@@ -1234,6 +1263,7 @@ def do_import(plan: dict) -> None:
         filler.Fill(board.Zones())
     board.BuildConnectivity()
     rpath = emi.return_path(board, plan)
+    layout = layout_check.check(board, plan)
     pcbnew.SaveBoard(plan["pcb"], board)
     tracks = [t for t in board.GetTracks()]
     vias = [t for t in tracks if isinstance(t, pcbnew.PCB_VIA)]
@@ -1245,7 +1275,7 @@ def do_import(plan: dict) -> None:
     print(json.dumps({"tracks": len(tracks) - len(vias), "vias": len(vias), "length_mm": round(length, 1),
                       "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling,
                       "widened_power": widened, "gnd_poured": poured, "stitch_vias": stitched,
-                      "pour_keepback": keepback, "return_path": rpath,
+                      "pour_keepback": keepback, "return_path": rpath, "layout": layout, "repaired": repaired,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
 
 

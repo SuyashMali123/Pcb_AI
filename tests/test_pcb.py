@@ -154,6 +154,10 @@ class TestBoardEndToEnd(unittest.TestCase):
         self.assertEqual(rep.routing["return_path_issues"], [])
         self.assertTrue(rep.routing["pour_keepback"])
         self.assertEqual([h.verdict for h in rep.thermal], ["ok"])
+        # placement: decoupling, buck input loop, switch node and feedback within their limits
+        lay = rep.routing["layout"]
+        self.assertTrue({"decoupling", "hot_loop", "switch_node", "feedback"} <= {i["kind"] for i in lay})
+        self.assertEqual([i for i in lay if not i["ok"]], [])
 
     def test_six_layer_board_is_clean(self):
         from pcbai.design import build_circuit, load_spec

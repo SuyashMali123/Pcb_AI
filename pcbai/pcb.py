@@ -234,6 +234,10 @@ DIELECTRIC = {2: (1.5, 4.5), 4: (0.21, 4.4), 6: (0.21, 4.4), 8: (0.21, 4.4), 10:
 USB_SKEW_MAX = 1.25
 # EMI: nets whose edges are fast enough that their return current follows the track
 FAST_NET = re.compile(r"USB_D|SCK|SCL|CLK|SWCLK|MCO|OSC|XTAL|SPI|SDIO|ETH|TX|RX|MOSI|MISO|SW_", re.I)
+LAYOUT_WHY = {"decoupling": "decoupling capacitor", "bulk": "bulk capacitor",
+              "hot_loop": "regulator input loop", "switch_node": "switch node",
+              "feedback": "feedback divider", "crystal": "crystal"}
+ESD_VALUE = re.compile(r"USBLC|TPD\d|ESD|PESD|SP05|PRTR", re.I)
 SHIELD_NET = re.compile(r"SHIELD|CHASSIS|EARTH", re.I)
 RETURN_GAP_WARN = 2.0       # mm without a reference plane that is worth a look on a slow net
 STITCH_PITCH = (4.0, 6.0)   # edge fence and grid pitch of the GND stitching vias (kicad_side/emi.py)     # mm; common USB 2.0 high-speed intra-pair guideline (50 mil)
@@ -261,6 +265,22 @@ def diff_pair_geometry(z: float, h: float, er: float, gap: float, wmin: float, w
         else:
             hi = mid
     return round((lo + hi) / 2, 2)
+
+
+def supply_pins(circ) -> dict[str, list[str]]:
+    """IC pins that take power (symbol type power_in, not ground): where decoupling belongs."""
+    from pcbai.design import GROUND_PIN
+    out = {}
+    for ref, part in circ.parts.items():
+        if not ref.startswith("U"):
+            continue
+        sym = circ.lib().get(part.lib_id)
+        if sym is None:
+            continue
+        pins = sorted({p.number for p in sym.pins if p.type == "power_in" and not GROUND_PIN.match(p.name)})
+        if pins:
+            out[ref] = pins
+    return out
 
 
 def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | None = None,
@@ -345,6 +365,12 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         "diff_pairs": diff_pairs,
         "edge_parts": list(constraints.get("connectors_on_edge", []) or []),
         "hot_parts": hot,
+        "rails": sorted({kn[n] for n in circ.nets if n in {"VBUS", *rails}}),
+        "reg_inputs": {e["ref"]: kn.get(e.get("input", "VBUS"), e.get("input", "VBUS"))
+                       for e in d.spec.get("parts", []) or [] if e.get("ref") in circ.parts
+                       and circ.parts[e["ref"]].block.startswith(("buck_", "ldo_"))},
+        "supply_pins": supply_pins(circ),
+        "esd_parts": sorted(r for r, p in circ.parts.items() if ESD_VALUE.search(p.value)),
         "thermal_sensitive": sensitive,
         "libraries": {k: str(v.resolve()) for k, v in (libraries or {}).items()},
     }
@@ -539,6 +565,13 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
                                 + (" - a fast signal" if rp["net"] in fast else ""))
     if rep.routing.get("stitch_vias"):
         rep.routing["stitch_pitch_mm"] = STITCH_PITCH
+    for it in rep.routing.get("repaired", []):
+        if not it["ok"]:
+            rep.warnings.append(f"repair: could not join {it['net'].split('/')[-1]} from {it['from']} to {it['to']}")
+    for it in rep.routing.get("layout", []):
+        if not it["ok"]:
+            rep.warnings.append(f"placement: {it['ref']} is {it['dist_mm']} mm from {it['target']} "
+                                f"({LAYOUT_WHY[it['kind']]}; aim for {it['limit_mm']} mm or less)")
     usb = plan["rules"]["classes"].get("USB", {}).get("nets")
     routed_pair = any(dp.get("ok") for dp in rep.routing.get("diff_pairs", []))
     if routed_pair:

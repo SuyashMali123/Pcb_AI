@@ -313,6 +313,14 @@ def cmd_pcb(args: argparse.Namespace) -> int:
         bad = len(r.get("return_path_issues", []))
         print(f"EMI: {r['stitch_vias']} GND stitching vias, pour kept back from the diff pair, "
               f"return path: {'all signals over a plane' if not bad else f'{bad} nets with gaps (see warnings)'}")
+    lay = r.get("layout", [])
+    if lay:
+        bad = [i for i in lay if not i["ok"]]
+        print(f"placement: {len(lay) - len(bad)} of {len(lay)} critical distances within limits "
+              "(decoupling, regulator loop, switch node, feedback)")
+    if r.get("repaired"):
+        print(f"repair: {sum(1 for f in r['repaired'] if f['ok'])} of {len(r['repaired'])} open connections "
+              "finished after the autorouter")
     for dp in r.get("diff_pairs", []):
         if dp.get("ok"):
             print(f"pair {dp['p']}/{dp['n']}: {dp['width']} mm / {dp['gap']} mm gap, {dp['coupled_mm']} mm coupled, "

@@ -240,6 +240,16 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   error. Thermal pads (exposed pads, power tabs) on a plane net connect solidly to the planes and
   get a grid of thermal vias when the footprint has none; regulator pads on plane nets connect
   solidly too. `pcbai spec` picks an LDO only where it stays below 100 C, else the buck;
+- **placement quality**: parts are placed by priority: small decoupling capacitors on the IC's
+  supply pins (symbol type power_in, never EN or sense pins) and a buck's input capacitors
+  first, then its inductor (pulled hard to the switch pin), then the feedback divider (pulled to
+  FB), then the rest. The finished board is measured pad edge to pad edge: decoupling <= 2 mm
+  from each supply pin, buck small input capacitor <= 2 mm and bulk <= 3 mm from VIN, inductor
+  <= 2 mm from SW, feedback divider <= 3 mm from FB, bulk capacitors <= 6 mm, crystal <= 4 mm;
+  anything over is a warning with the distance;
+- **repair router**: connections the autorouter leaves open are finished by an A* router on the
+  outer layers (0.1 mm grid, 0/45/90 degrees, vias between layers, fab clearance to all other
+  copper, keepouts and the edge), and reported;
 - **EMI**: GND pours on both outer layers (kept back from the differential pair so it stays an
   edge-coupled microstrip), GND stitching vias every 4 mm along the board edge and on a 6 mm grid
   wherever they clear everything, and a return-path check that every signal track has a plane
