@@ -35,7 +35,8 @@ TJ_WARN, TJ_MAX = 100.0, 125.0
 BUCK_EFFICIENCY = 0.88          # at the rail current, typical for a 5 V -> 3.3 V synchronous buck
 BUCK_IC_SHARE = 0.7             # the rest is lost in the inductor and capacitors
 # typical supply current per load (A) when the spec gives none
-LOAD_CURRENT = [(r"^MCU", 0.05), (r"sensor", 0.005), (r"EEPROM|flash|memory", 0.005), (r"LED", 0.01)]
+LOAD_CURRENT = [(r"^MCU", 0.05), (r"CAN transceiver", 0.07), (r"RS-?485", 0.06),   # bus driven, terminated
+                (r"sensor", 0.005), (r"EEPROM|flash|memory", 0.005), (r"LED", 0.01)]
 LOAD_DEFAULT = 0.01
 ESTIMATE_MARGIN = 1.5
 
@@ -76,7 +77,8 @@ def estimate_rail_current(spec: dict) -> float:
     total = 0.0
     for p in spec.get("parts", []) or []:
         role = p.get("role", "")
-        if re.search(r"buck|LDO|regulator|connector|receptacle|header", role, re.I):
+        if re.search(r"buck|LDO|regulator|connector|receptacle|header", role, re.I) and \
+                not re.search(r"transceiver", role, re.I):
             continue
         total += next((a for pat, a in LOAD_CURRENT if re.search(pat, role, re.I)), LOAD_DEFAULT)
     return round(total * ESTIMATE_MARGIN, 3)

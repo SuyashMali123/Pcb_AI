@@ -177,8 +177,9 @@ class Placer:
 
     # clusters ----------------------------------------------------------------
     def best_spot(self, p: Part, targets: list[tuple[tuple[float, float], str]], near: tuple[float, float],
-                  local: list | None, use_area: bool, radius: float = 18.0):
-        """Best (x, y, rot) for p: its pads on each target net close to the target points."""
+                  local: list | None, use_area: bool, radius: float = 18.0, pair_ends: list | None = None):
+        """Best (x, y, rot) for p: its pads on each target net close to the target points.
+        pair_ends: [((anchor P pad xy, anchor N pad xy), (my P pad, my N pad))] to keep in order."""
         best = None
         rots = (0, 90, 180, 270)
         step = GRID
@@ -203,6 +204,15 @@ class Placer:
                     px, py = p.pad(num, x, y, rot)
                     cost += (t[2] if len(t) > 2 else 1.0) * math.hypot(px - tx, py - ty)
                 cost += 0.05 * (rot % 180 != 0)
+                if pair_ends:        # keep a differential pair's order (no crossing between the ends)
+                    for (ap, an), (pp, pn) in pair_ends:
+                        ppx, ppy = p.pad(pp, x, y, rot)
+                        pnx, pny = p.pad(pn, x, y, rot)
+                        ux, uy = (ppx + pnx) / 2 - (ap[0] + an[0]) / 2, (ppy + pny) / 2 - (ap[1] + an[1]) / 2
+                        sa = ux * (ap[1] - an[1]) - uy * (ap[0] - an[0])
+                        sb = ux * (ppy - pny) - uy * (ppx - pnx)
+                        if sa * sb < 0:
+                            cost += 5.0
                 if best is None or cost < best[0]:
                     best = (cost, x, y, rot)
         return best
@@ -226,6 +236,7 @@ class Placer:
         rest = [r for r in refs if r != anchor and not self.parts[r].placed]
 
         supply = set(self.plan.get("supply_pins", {}).get(anchor, []))
+        pair_nets = {n for dp in self.plan.get("diff_pairs", []) for n in (dp["p"], dp["n"])}
         supply_nets = {self.pad_net.get((anchor, q)) for q in supply} - {None}
 
         def link(r):
@@ -236,13 +247,19 @@ class Placer:
             shared = (nets & set(a_nets)) - GROUND
             two = len(self.parts[r].geo[0][1]) == 2
             f = self.farads.get(r, 0.0)
+            if r.startswith("C") and two and nets & GROUND and not shared & supply_nets:
+                owner = next((m for m in rest if any(self.pad_net.get((m, q)) in nets - GROUND
+                                                     for q in self.plan.get("supply_pins", {}).get(m, []))), None)
+                if owner:          # right after the IC whose supply it decouples
+                    o_shared = (self.nets_of(owner) & set(a_nets)) - GROUND
+                    return (4, -len(o_shared), -self.parts[owner].n_pads + 0.5, f + 0.0, r)
             if r.startswith("C") and two and nets & GROUND and shared & supply_nets:
-                return (0 if f <= 1.0e-6 or a.block.startswith("buck_") else 3, f, r)
+                return (0 if f <= 1.0e-6 or a.block.startswith("buck_") else 3, f, 0, 0.0, r)
             if r.startswith("L") and any(n.split("/")[-1].startswith("SW_") for n in shared):
-                return (1, 0.0, r)
+                return (1, 0.0, 0, 0.0, r)
             if r.startswith("R") and any(n.split("/")[-1].startswith("FB_") for n in shared):
-                return (2, 0.0, r)
-            return (4, -len(shared), r)
+                return (2, 0.0, 0, 0.0, r)
+            return (4, -len(shared), -self.parts[r].n_pads, 0.0, r)
         for r in sorted(rest, key=link):
             p = self.parts[r]
             targets = []
@@ -260,6 +277,15 @@ class Placer:
                     bn = net.split("/")[-1]
                     weight = 3.0 if bn.startswith(("SW_", "FB_")) else 2.0 if decap else 1.0
                     targets.append((a.pad(apad), num, weight))
+                    # a part on a differential pair (ESD, termination) also goes towards the
+                    # block's other end of the pair, so it sits in the line of flow
+                    if net in pair_nets:
+                        for m in members[1:]:
+                            mq = next((q for q in self.parts[m].geo[self.parts[m].rot][1]
+                                       if self.pad_net.get((m, q)) == net), None)
+                            if mq is not None:
+                                targets.append((self.parts[m].pad(mq), num, 1.0))
+                                break
                     # a two-pin part between this pin and ground (decoupling): its ground pad
                     # goes to the anchor's nearest ground pin
                     if len(p.geo[0][1]) == 2:
@@ -273,16 +299,39 @@ class Placer:
                 else:  # nets to other members of the block
                     others = [m for m in members if m != anchor and any(
                         self.pad_net.get((m, q)) == net for q in self.parts[m].geo[self.parts[m].rot][1])]
-                    if others and net not in GROUND:
+                    decap = r.startswith("C") and len(p.geo[0][1]) == 2 and self.nets_of(r) & GROUND
+                    # a decoupling capacitor goes to the supply pin of the IC that owns this rail
+                    owner = next((m for m in others if any(
+                        self.pad_net.get((m, q)) == net for q in self.plan.get("supply_pins", {}).get(m, []))), None)
+                    if decap and owner and net not in GROUND:
+                        m = self.parts[owner]
+                        sp = [q for q in self.plan["supply_pins"][owner] if self.pad_net.get((owner, q)) == net]
+                        q = min(sp, key=lambda q: assigned.get((owner, q), 0))
+                        assigned[(owner, q)] = assigned.get((owner, q), 0) + 1
+                        targets.append((m.pad(q), num, 2.0))
+                        other = next(o for o in p.geo[0][1] if o != num)
+                        gq = [g for g in m.geo[m.rot][1] if self.pad_net.get((owner, g)) in GROUND]
+                        if gq:
+                            sx, sy = m.pad(q)
+                            g = min(gq, key=lambda g: math.hypot(m.pad(g)[0] - sx, m.pad(g)[1] - sy))
+                            if math.hypot(m.pad(g)[0] - sx, m.pad(g)[1] - sy) < 4.0:
+                                targets.append((m.pad(g), other, 1.0))
+                    elif others and net not in GROUND:
                         m = self.parts[others[0]]
                         q = next(q for q in m.geo[m.rot][1] if self.pad_net.get((others[0], q)) == net)
                         targets.append((m.pad(q), num))
             if not targets:
                 targets = [((a.x, a.y), next(iter(p.geo[0][1])))]
             near = (sum(t[0][0] for t in targets) / len(targets), sum(t[0][1] for t in targets) / len(targets))
-            spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute)
+            ends = []
+            for dp in self.plan.get("diff_pairs", []):
+                mine = {self.pad_net.get((r, q)): q for q in p.geo[0][1]}
+                if dp["p"] in mine and dp["n"] in mine and dp["p"] in a_nets and dp["n"] in a_nets \
+                        and r.startswith("U"):
+                    ends.append(((a.pad(a_nets[dp["p"]][0]), a.pad(a_nets[dp["n"]][0])), (mine[dp["p"]], mine[dp["n"]])))
+            spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, pair_ends=ends)
             if spot is None:
-                spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, radius=40)
+                spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, radius=40, pair_ends=ends)
             if spot is None:
                 raise SystemExit(f"no room for {r} near {anchor}")
             _c, x, y, rot = spot
@@ -988,6 +1037,64 @@ def widen_power_tracks(board, plan: dict) -> int:
     return widened
 
 
+def split_t_junctions(board) -> int:
+    """A track ending in the middle of another track of its net (a T): split the other track
+    there, so the joint is a real end point (KiCad flags a T as a dangling end otherwise)."""
+    tracks = [t for t in board.GetTracks() if not isinstance(t, pcbnew.PCB_VIA)]
+    ends: dict[tuple, int] = {}
+    for t in tracks:
+        for e in (t.GetStart(), t.GetEnd()):
+            ends[(t.GetNetCode(), t.GetLayer(), e.x, e.y)] = ends.get((t.GetNetCode(), t.GetLayer(), e.x, e.y), 0) + 1
+    anchors = set()
+    for fp in board.GetFootprints():
+        for q in fp.Pads():
+            anchors.add((q.GetNetCode(), q.GetPosition().x, q.GetPosition().y))
+    split = 0
+    for t in list(tracks):
+        for e in (t.GetStart(), t.GetEnd()):
+            key = (t.GetNetCode(), t.GetLayer(), e.x, e.y)
+            if ends.get(key, 0) > 1 or (t.GetNetCode(), e.x, e.y) in anchors:
+                continue
+            for host in tracks:
+                if host is t or host.GetNetCode() != t.GetNetCode() or host.GetLayer() != t.GetLayer():
+                    continue
+                a, b = host.GetStart(), host.GetEnd()
+                if (a.x, a.y) == (e.x, e.y) or (b.x, b.y) == (e.x, e.y):
+                    continue
+                if not host.HitTest(e, 0):
+                    continue
+                dx, dy = b.x - a.x, b.y - a.y
+                L2 = dx * dx + dy * dy
+                if L2 == 0:
+                    continue
+                u = ((e.x - a.x) * dx + (e.y - a.y) * dy) / L2
+                if u <= 0.001 or u >= 0.999:
+                    continue
+                P = pcbnew.VECTOR2I(int(a.x + u * dx), int(a.y + u * dy))
+                for s_, e_ in ((a, P), (P, b)):
+                    n = pcbnew.PCB_TRACK(board)
+                    n.SetStart(s_)
+                    n.SetEnd(e_)
+                    n.SetWidth(host.GetWidth())
+                    n.SetLayer(host.GetLayer())
+                    n.SetNet(host.GetNet())
+                    n.SetLocked(host.IsLocked())
+                    board.Add(n)
+                    _KEEP.append(n)
+                    tracks.append(n)
+                if (e.x, e.y) == (t.GetStart().x, t.GetStart().y):
+                    t.SetStart(P)
+                else:
+                    t.SetEnd(P)
+                tracks.remove(host)
+                _KEEP.append(host)
+                board.Remove(host)
+                ends[(t.GetNetCode(), t.GetLayer(), P.x, P.y)] = 3
+                split += 1
+                break
+    return split
+
+
 def remove_dangling(board) -> int:
     """Delete unlocked tracks with an end that touches nothing (router leftovers), repeatedly,
     since removing one can leave its neighbour dangling."""
@@ -1231,6 +1338,7 @@ def do_import(plan: dict) -> None:
     reapply_fanout(board, plan)
     trimmed = trim_track_ends(board)
     dangling = remove_dangling(board)
+    t_split = split_t_junctions(board)
     widened = widen_power_tracks(board, plan)
     import repair
     board.BuildConnectivity()
@@ -1255,6 +1363,14 @@ def do_import(plan: dict) -> None:
         if gnd is not None and layer not in used:
             add_zone(board, layer, gnd, plan, priority=0)
             poured.append(lname)
+    # ground pads of ICs and diodes connect solidly to the pours (tracks can block thermal spokes;
+    # two-pad passives keep their thermal relief so they do not tombstone in reflow)
+    for fp in board.GetFootprints():
+        fpads = list(fp.Pads())
+        if len(fpads) >= 3:
+            for q in fpads:
+                if q.GetNetname() == plan.get("gnd_net", "GND") and q.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
+                    q.SetLocalZoneConnection(pcbnew.ZONE_CONNECTION_FULL)
     filler = pcbnew.ZONE_FILLER(board)
     filler.Fill(board.Zones())
     stitched = emi.stitch(board, plan, gnd) if gnd is not None else 0
@@ -1273,7 +1389,7 @@ def do_import(plan: dict) -> None:
         if not isinstance(t, pcbnew.PCB_VIA):
             per_net[t.GetNetname()] = per_net.get(t.GetNetname(), 0.0) + mm(t.GetLength())
     print(json.dumps({"tracks": len(tracks) - len(vias), "vias": len(vias), "length_mm": round(length, 1),
-                      "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling,
+                      "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling, "t_junctions_split": t_split,
                       "widened_power": widened, "gnd_poured": poured, "stitch_vias": stitched,
                       "pour_keepback": keepback, "return_path": rpath, "layout": layout, "repaired": repaired,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))

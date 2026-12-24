@@ -58,7 +58,35 @@ def _dedupe(pts):
     return out
 
 
-MIN_SEG = 0.1      # mm; shorter pieces trip Freerouting 1.9 (and look like mistakes)
+MIN_SEG = 0.1
+TAPPED = ("CAN", "RS485")      # pairs whose protection/termination parts are stubs, not in line      # mm; shorter pieces trip Freerouting 1.9 (and look like mistakes)
+
+
+def _widen_chamfers(pts, need):
+    """A 45-degree chamfer between two perpendicular axis-aligned pieces that is shorter than
+    `need` collapses on the pair's inner line: move its ends back along the neighbours."""
+    pts = [tuple(q) for q in pts]
+    for k in range(1, len(pts) - 2):
+        a, b, c, d = pts[k - 1], pts[k], pts[k + 1], pts[k + 2]
+        bc = (c[0] - b[0], c[1] - b[1])
+        if abs(abs(bc[0]) - abs(bc[1])) > 1e-3 or math.hypot(*bc) >= need:
+            continue
+        ab, cd = (b[0] - a[0], b[1] - a[1]), (d[0] - c[0], d[1] - c[1])
+        if abs(ab[1]) < 1e-6 and abs(cd[0]) < 1e-6:
+            C = (d[0], a[1])
+        elif abs(ab[0]) < 1e-6 and abs(cd[1]) < 1e-6:
+            C = (a[0], d[1])
+        else:
+            continue
+        la, ld = math.hypot(a[0] - C[0], a[1] - C[1]), math.hypot(d[0] - C[0], d[1] - C[1])
+        t = min(need / math.sqrt(2), la - MIN_SEG, ld - MIN_SEG)
+        if t <= math.hypot(b[0] - C[0], b[1] - C[1]) + 1e-6:
+            continue
+        ua = ((a[0] - C[0]) / la, (a[1] - C[1]) / la)
+        ud = ((d[0] - C[0]) / ld, (d[1] - C[1]) / ld)
+        pts[k] = (C[0] + ua[0] * t, C[1] + ua[1] * t)
+        pts[k + 1] = (C[0] + ud[0] * t, C[1] + ud[1] * t)
+    return pts
 
 
 def _clean(pts):
@@ -331,7 +359,7 @@ class PairRouter:
         return False
 
     # ------------------------------------------------------------------ grid search
-    def grid_route(self, S, E, d0, d1, R, nets, skip=(), escape=0.0):
+    def grid_route(self, S, E, d0, d1, R, nets, skip=(), escape=0.0, bend=1.0):
         """Octilinear grid search with bend costs. `escape` > 0: cells within that distance of
         another net's pad cost 5x, so the route leaves room for the pins to escape."""
         c = self.c
@@ -424,15 +452,13 @@ class PairRouter:
             return DIRS.index((sx, sy)) if (sx, sy) != (0, 0) else 0
         dstart = dir_index(d0) if d0 is not None else 0
         dgoal = dir_index((-d1[0], -d1[1])) if d1 is not None else None
-        turn = [0.0, 0.15, 0.8, 9.0, 99.0]
+        turn = [0.0, 0.15 * bend, 0.8 * bend, 9.0, 99.0]
 
         def h(i, j):
             dx, dy = abs(i - ei), abs(j - ej)
             return GRID * (max(dx, dy) + (math.sqrt(2) - 1) * min(dx, dy))
 
         start = (si, sj, dstart)
-        if d0 is None:
-            turn = [0.0, 0.15, 0.8, 9.0, 99.0]
         best = {start: 0.0}
         prev = {}
         heap = [(h(si, sj), 0.0, start)]
@@ -562,9 +588,27 @@ class PairRouter:
                 del self.added[mark:]
             return f"no short path between {T1['ref']} and {T2['ref']}"
         R = g / 2 + w + self.c.clr + 0.02
-        path = self.grid_route(m1, m2, T1["dir"], T2["dir"], R, (P, N), escape=1.2)
+        for bend in (1.0, 6.0):
+            err = self._coupled(T1, T2, m1, m2, R, g, w, P, N, bend)
+            if err is None or not err.startswith("pair corners too tight"):
+                return err
+        return err
+
+    def _coupled(self, T1, T2, m1, m2, R, g, w, P, N, bend):
+        bw = min(T1["w"], T2["w"])
+        path = self.grid_route(m1, m2, T1["dir"], T2["dir"], R, (P, N), escape=1.2, bend=bend)
         if path is None or len(path) < 2:
             return f"no room for the pair between {T1['ref']} and {T2['ref']}"
+        off = (g + w) / 2
+        # a first/last step shorter than the pair is wide (left from pushing the ends off the
+        # pads) collapses on the inner line: start/end the pair after it, the fan-out hops reach it
+        path = _clean(path)
+        stub = 2 * off + MIN_SEG
+        while len(path) > 2 and math.hypot(path[1][0] - path[0][0], path[1][1] - path[0][1]) < stub:
+            path.pop(0)
+        while len(path) > 2 and math.hypot(path[-1][0] - path[-2][0], path[-1][1] - path[-2][1]) < stub:
+            path.pop()
+        path = _widen_chamfers(path, 2 * off * math.tan(math.pi / 8) + MIN_SEG + 0.02)
         dx, dy = _unit(path[1][0] - path[0][0], path[1][1] - path[0][1])
         # which side of the pair D+ is on: from the D- -> D+ vector across the pins
         v1 = (T1["P"][0] - T1["N"][0], T1["P"][1] - T1["N"][1])
@@ -580,6 +624,10 @@ class PairRouter:
             path = _clean(path)
             lines = {P: _clean(_offset(path, side * off)), N: _clean(_offset(path, -side * off))}
             if len(lines[P]) != len(lines[N]):
+                r3 = lambda q: [round(q[0], 3), round(q[1], 3)]
+                self.debug = {"path": [r3(q) for q in path], "P": [r3(q) for q in lines[P]],
+                              "N": [r3(q) for q in lines[N]], "T1": [r3(T1["P"]), r3(T1["N"]), T1["dir"]],
+                              "T2": [r3(T2["P"]), r3(T2["N"]), T2["dir"]], "bend": bend}
                 return f"pair corners too tight between {T1['ref']} and {T2['ref']}"
         for net, pts in lines.items():
             if not self.c.path_clear(net, pts, [w] * (len(pts) - 1)):
@@ -662,6 +710,7 @@ class PairRouter:
     # ------------------------------------------------------------------ one pair
     def route(self, pair) -> dict:
         self.pair, self.added, self.stub_ids, self.coupled = pair, [], set(), []
+        self.debug = None
         P, N = pair["p"], pair["n"]
         rep = {"p": P, "n": N, "ok": False}
         if P not in self.c.nets or N not in self.c.nets:
@@ -672,7 +721,8 @@ class PairRouter:
             for pd, fp, pb in self.pads(net):
                 by.setdefault(fp.GetReference(), {"p": [], "n": [], "fp": fp})[k].append((pd, fp, pb))
         parts = [r for r, v in by.items() if v["p"] and v["n"]]
-        conn = [r for r in parts if r.startswith("J") and len(by[r]["p"]) == 2 and len(by[r]["n"]) == 2]
+        conn = ([r for r in parts if r.startswith("J") and len(by[r]["p"]) == 2 and len(by[r]["n"]) == 2]
+                or [r for r in parts if r.startswith("J")])
         if len(parts) < 2:
             rep["reason"] = "fewer than two parts on the pair"
             return rep
@@ -680,6 +730,12 @@ class PairRouter:
             self.pos(by[r]["fp"])[0] - self.c.x0, self.c.x0 + self.c.w - self.pos(by[r]["fp"])[0],
             self.pos(by[r]["fp"])[1] - self.c.y0, self.c.y0 + self.c.h - self.pos(by[r]["fp"])[1]))]
         rest = [r for r in parts if r != chain[0]]
+        if pair.get("kind") in TAPPED and rest:
+            # field buses: the pair runs from the connector to the transceiver; ESD clamps and
+            # termination sit beside it on short stubs (harmless at these bit rates)
+            end = max(rest, key=lambda r: by[r]["fp"].GetPadCount())
+            rep["taps"] = sorted(r for r in rest if r != end)
+            rest = [end]
         while rest:
             here = self.pos(by[chain[-1]]["fp"])
             nxt = min(rest, key=lambda r: math.hypot(self.pos(by[r]["fp"])[0] - here[0], self.pos(by[r]["fp"])[1] - here[1]))

@@ -28,6 +28,9 @@ from pcbai.thermal import estimate_rail_current, ldo_ok
 DEFAULT_USB_C = "USB4105-GF-A"      # GCT, footprint in KiCad's library
 DEFAULT_BUCK = "TPS62130"           # the buck with a recipe in design.py
 DEFAULT_LDO = "AP2112K-3.3"         # 600 mA, SOT-23-5, VIN/EN/VOUT
+DEFAULT_CAN = "SN65HVD230"          # 3.3 V CAN transceiver, up to 1 Mbit/s (classic CAN)
+DEFAULT_CAN_FD = "TJA1051T-3"       # CAN FD up to 5 Mbit/s, needs 5 V + VIO
+DEFAULT_RS485 = "MAX3485"           # 3.3 V RS-485, 10 Mbit/s
 LDO_FOOTPRINT = "Package_TO_SOT_SMD:SOT-23-5"
 NOT_PARTS = {"USB2", "USB3", "I2C", "I3C", "SPI", "UART", "SWD", "JTAG", "M2", "M3", "M4", "M25", "IPC2221",
              "FR4", "ENIG", "HASL", "RS485", "RS232", "CAN", "LIN", "0402", "0603", "0805", "1206", "JLCPCB",
@@ -73,6 +76,10 @@ def role_for(lib: str, sym: str, text: str, mpn: str) -> tuple[str, str | None]:
         return "I2C EEPROM", None
     if lib.startswith("Connector") and "USB" in sym.upper():
         return "USB-C receptacle", None
+    if lib == "Interface_CAN_LIN" and not re.search(r"LIN|MCP25625|MCP251", sym.upper()):
+        return "CAN transceiver", None
+    if lib == "Interface_UART" and re.search(r"485|THVD14|ISL3|SP348|ADM348|LTC285", sym.upper()):
+        return "RS-485 transceiver", None
     return lib.replace("_", " "), None
 
 
@@ -158,6 +165,21 @@ def parse_request(text: str, name: str | None = None) -> Request:
     if has(r"usb.?c") and "usb-c" not in roles:
         e = add("J", DEFAULT_USB_C, "USB-C receptacle")
         req.notes.append(f"{e['ref']}: USB-C receptacle {DEFAULT_USB_C} (GCT, 16-pin, KiCad footprint)")
+    roles = " ".join(p["role"].lower() for p in parts)
+    if has(r"\bcan\b|can.?fd|can.?bus") and "can transceiver" not in roles:
+        fd = has(r"can.?fd")
+        five = has(r"usb|5\s*v")
+        mpn = DEFAULT_CAN_FD if fd and five else DEFAULT_CAN
+        e = add("U", mpn, "CAN transceiver")
+        req.notes.append(f"{e['ref']}: CAN transceiver {mpn} ("
+                         + ("CAN FD, 5 V bus side from VBUS" if mpn == DEFAULT_CAN_FD else
+                            "3.3 V, classic CAN up to 1 Mbit/s; say 'CAN FD' with a 5 V supply for TJA1051T-3")
+                         + "), bus terminal, ESD clamp and split 120R termination")
+    if has(r"rs.?485|rs.?422") and "rs-485 transceiver" not in roles:
+        e = add("U", DEFAULT_RS485, "RS-485 transceiver")
+        req.notes.append(f"{e['ref']}: RS-485 transceiver {DEFAULT_RS485} (3.3 V, 10 Mbit/s, DE from the USART), "
+                         "bus terminal, ESD clamp and 120R termination")
+
 
     # rails: "3.3 V", "3V3", "1 A"
     for m in re.finditer(r"(\d+(?:[.,]\d+)?)\s*v(?![a-z])|(\d)v(\d)", low):
@@ -216,6 +238,12 @@ def parse_request(text: str, name: str | None = None) -> Request:
         ifaces.append({"type": "SWD", "connector": conn})
     elif any(p["role"] == "MCU" for p in parts):
         req.notes.append("no debug header asked for; say 'SWD' (or 'Tag-Connect') to add one")
+    if any(p["role"] == "CAN transceiver" for p in parts):
+        ifaces.append({"type": "CAN", "termination": not has(r"no termination|without termination"),
+                       "edge": "bottom"})
+    if any(p["role"] == "RS-485 transceiver" for p in parts):
+        ifaces.append({"type": "RS485", "termination": not has(r"no termination|without termination"),
+                       "edge": "right" if any(p["role"] == "CAN transceiver" for p in parts) else "bottom"})
     spec["interfaces"] = ifaces
 
     cons: dict = {}
@@ -230,7 +258,8 @@ def parse_request(text: str, name: str | None = None) -> Request:
     if not parts:
         req.unknown.append("no parts recognised: name them by part number (e.g. STM32G0B1CBT6, SHT40-AD1B)")
     for p in parts:
-        if p["role"] not in ("MCU", "USB-C receptacle") and not re.search(r"buck|ldo|sensor|eeprom", p["role"].lower()):
+        if p["role"] not in ("MCU", "USB-C receptacle") and not re.search(r"buck|ldo|sensor|eeprom|transceiver",
+                                                                          p["role"].lower()):
             req.notes.append(f"{p['ref']} {p['mpn']}: role '{p['role']}' has no recipe; only its power pins will "
                              "be wired, add `connections:` for the rest")
     # nothing part-number-like may vanish: each token is a part, a known non-part, or reported

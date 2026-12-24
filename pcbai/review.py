@@ -60,10 +60,13 @@ def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list
             z = next((p for p in plan.get("diff_pairs", []) if p["p"] == dp["p"]), {})
             imp = (f"{z.get('z')} ohm target {z.get('z_target')}" if z.get("controlled")
                    else "impedance not controlled (thick dielectric)")
+            from pcbai.pcb import SKEW_MAX
+            lim = SKEW_MAX.get(z.get("kind"), 1.25)
             out.append((f"Differential pair {dp['p'].strip('/')}/{dp['n'].strip('/')}",
-                        PASS if abs(dp["skew_mm"]) <= 1.25 and z.get("controlled", True) else WARN,
+                        PASS if abs(dp["skew_mm"]) <= lim and z.get("controlled", True) else WARN,
                         f"{dp['width']} / {dp['gap']} mm, {imp}, skew {dp['skew_mm']} mm "
-                        f"(was {dp.get('skew_before_mm')}), {dp['coupled_mm']} mm coupled"))
+                        f"(was {dp.get('skew_before_mm')}, limit {lim}), {dp['coupled_mm']} mm coupled"
+                        + (f"; on stubs: {', '.join(dp['taps'])}" if dp.get("taps") else "")))
         elif dp.get("reason") and not dp["reason"].startswith("fewer than two parts"):
             out.append((f"Differential pair {dp.get('p')}/{dp.get('n')}", WARN, f"not coupled: {dp['reason']}"))
     for h in rep.thermal:

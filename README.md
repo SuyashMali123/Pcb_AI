@@ -231,9 +231,18 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   with the breakout that balances the two lengths, the ESD array passed straight under (its VBUS
   and GND pins between the lines get their vias first), then the two tracks coupled at a constant
   gap with 45-degree corners, kept 1.2 mm off other parts' pins so they can still escape, and
-  length-matched with 45-degree bumps on the shorter track (example: 12.7 mm coupled, skew
-  0.96 mm, guideline 1.25 mm). On 2 layers the impedance cannot be controlled (1.5 mm to the
-  plane) and the report says so. What does not fit is rolled back and left to the autorouter;
+  length-matched with 45-degree bumps on the shorter track (example: skew 0.0 mm, guideline
+  1.25 mm). On 2 layers the impedance cannot be controlled (1.5 mm to the plane) and the report
+  says so. What does not fit is rolled back and left to the autorouter;
+- **CAN and RS-485**: name a transceiver (SN65HVD230, TJA1051T-3, MCP2562, MAX3485, THVD1450...)
+  or just say "CAN bus" / "RS-485". The recipe wires TXD/RXD to the MCU's FDCAN (RS-485: TX, RX
+  and the USART's hardware DE to DE + /RE, with RO pull-up and DE pull-down), 5 V transceivers
+  to the 5 V rail with VIO on the MCU rail, Rs/S/STBY to GND (high-speed mode), and on the bus
+  side a 3-pole terminal block on a board edge, an NUP2105L clamp at the connector and the
+  termination (CAN: split 2 x 60.4R + 4.7n; RS-485: 120R; `termination: false` for nodes in the
+  middle of a bus). The pair is routed coupled at 120 ohm (0.16 / 0.2 mm on 4 layers) from the
+  connector to the transceiver; the clamp and termination sit beside it on short stubs. Their
+  load counts in the regulator choice (an LDO that would run hot becomes the buck);
 - **thermal**: each regulator's loss (LDO (Vin - Vout) x I, buck from its efficiency) and its
   junction temperature from a typical theta_JA for the package (x1.4 on 2 layers), at the rail
   current from the spec or one estimated from the loads; over 100 C is a warning, over 125 C an
@@ -289,7 +298,7 @@ design does not leave the machine. `--passes N` sets its pass limit, `--no-outpu
 
 What it does not do yet: thermal simulation (the temperatures are estimates; use the datasheet's
 theta_JA where it matters), EMC simulation or pre-compliance (stitching and return paths are
-rules of thumb, not a radiated-emission prediction), pairs other than USB D+/D-, impedance for inner-layer (stripline) routing, or any placement judgement the
+rules of thumb, not a radiated-emission prediction), pairs other than USB, CAN and RS-485 (Ethernet, LVDS, MIPI), impedance for inner-layer (stripline) routing, or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools

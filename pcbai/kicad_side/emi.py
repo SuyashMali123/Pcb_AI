@@ -159,6 +159,18 @@ def return_path(board, plan: dict) -> list[dict]:
     for i, lid in enumerate(ids):
         adj = [ids[j] for j in (i - 1, i + 1) if 0 <= j < n]
         ref_zones[lid] = [(z, L) for L in adj for z in zones if z.IsOnLayer(L)]
+    # the planes' small cut-outs around through-hole pins and vias (antipads): the return current
+    # flows around them, so a track passing one still has its reference
+    holes = []
+    zc = float(plan["rules"].get("zone_clearance", 0.25))
+    for fp in board.GetFootprints():
+        for p in fp.Pads():
+            if p.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH):
+                r = max(mm(p.GetSize().x), mm(p.GetSize().y)) / 2 + zc + 0.1
+                holes.append((mm(p.GetPosition().x), mm(p.GetPosition().y), r))
+    for v in board.GetTracks():
+        if isinstance(v, pcbnew.PCB_VIA):
+            holes.append((mm(v.GetPosition().x), mm(v.GetPosition().y), mm(v.GetWidth()) / 2 + zc + 0.1))
     out: dict[str, dict] = {}
     for t in board.GetTracks():
         if isinstance(t, pcbnew.PCB_VIA) or t.GetNetname() in plane_nets or not t.GetNetname():
@@ -181,7 +193,8 @@ def return_path(board, plan: dict) -> list[dict]:
         for s in range(k + 1):
             x, y = ax + (bx - ax) * s / k, ay + (by - ay) * s / k
             pt = pcbnew.VECTOR2I(MM(x), MM(y))
-            ok = any(z.HitTestFilledArea(Ly, pt, 0) for z, Ly in refs)
+            ok = any(z.HitTestFilledArea(Ly, pt, 0) for z, Ly in refs) or \
+                any(math.hypot(x - hx, y - hy) < hr for hx, hy, hr in holes)
             if ok:
                 close_run()
                 run, run_start = 0.0, None

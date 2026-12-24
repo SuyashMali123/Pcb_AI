@@ -179,6 +179,30 @@ class SymbolLibrary:
             self._libs[name] = {s[1]: s for s in find_all(lib, "symbol")}
         return self._libs[name]
 
+    @staticmethod
+    def _flatten(syms: dict, sym_name: str, depth: int = 0) -> list:
+        """A derived symbol (extends) as KiCad flattens it: the base's graphics and pins, the
+        derived symbol's properties, except empty ones, which keep the base's value."""
+        node = copy.deepcopy(syms[sym_name])
+        ext = find(node, "extends")
+        if ext is None or depth > 8:
+            return node
+        base = SymbolLibrary._flatten(syms, str(ext[1]), depth + 1)
+        base_name = base[1]
+        own_props = {p[1]: p for p in find_all(node, "property")}
+        flat: list = [Sym("symbol"), sym_name]
+        for child in base[2:]:
+            if isinstance(child, list) and child and child[0] == "property" and child[1] in own_props:
+                own = own_props.pop(child[1])
+                flat.append(child if own[2] == "" and child[2] != "" else own)
+            elif isinstance(child, list) and child and child[0] == "symbol":
+                child[1] = str(child[1]).replace(base_name, sym_name, 1)
+                flat.append(child)
+            else:
+                flat.append(child)
+        flat.extend(own_props.values())
+        return flat
+
     def get(self, lib_id: str) -> LibSymbol:
         if lib_id in self._cache:
             return self._cache[lib_id]
@@ -188,23 +212,7 @@ class SymbolLibrary:
         syms = self._lib(lib_name)
         if sym_name not in syms:
             raise SchematicError(f"symbol {sym_name!r} not in library {lib_name!r}")
-        node = copy.deepcopy(syms[sym_name])
-        ext = find(node, "extends")
-        if ext is not None:
-            base = copy.deepcopy(syms[ext[1]])
-            base_name = base[1]
-            own_props = {p[1]: p for p in find_all(node, "property")}
-            flat: list = [Sym("symbol"), sym_name]
-            for child in base[2:]:
-                if isinstance(child, list) and child and child[0] == "property" and child[1] in own_props:
-                    flat.append(own_props.pop(child[1]))
-                elif isinstance(child, list) and child and child[0] == "symbol":
-                    child[1] = str(child[1]).replace(base_name, sym_name, 1)
-                    flat.append(child)
-                else:
-                    flat.append(child)
-            flat.extend(own_props.values())
-            node = flat
+        node = self._flatten(syms, sym_name)
         node[1] = lib_id
         node = to_kicad9(node)
         pins: list[LibPin] = []

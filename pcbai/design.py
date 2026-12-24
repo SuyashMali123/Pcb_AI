@@ -90,6 +90,7 @@ class Design:
     used_pins: set[str] = field(default_factory=set)
     interfaces: dict[str, dict] = field(default_factory=dict)
     block_notes: dict[str, list[str]] = field(default_factory=dict)
+    edge_parts: dict[str, str] = field(default_factory=dict)     # ref -> board edge (top/bottom/left/right)
 
     # passives -----------------------------------------------------------
     def size_for(self, kind: str, value: float) -> str:
@@ -166,6 +167,8 @@ ROLE_RECIPES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bbuck\b|step.?down", re.I), "buck"),
     (re.compile(r"\bldo\b|linear reg", re.I), "ldo"),
     (re.compile(r"\bmcu\b|microcontroller", re.I), "mcu"),
+    (re.compile(r"\bcan\b.*transceiver|can.?fd|can bus|\bcan\b", re.I), "can"),
+    (re.compile(r"rs.?485|rs.?422", re.I), "rs485"),
     (re.compile(r"sensor|eeprom|i2c", re.I), "i2c_device"),
 ]
 
@@ -424,6 +427,156 @@ def recipe_i2c_device(d: Design, ref: str, entry: dict) -> None:
     d.interfaces.setdefault("I2C", {}).setdefault("devices", []).append(ref)
 
 
+# ------------------------------------------------------------------------ field buses
+BUS_TERMINAL_FP = "TerminalBlock_Phoenix:TerminalBlock_Phoenix_PT-1,5-3-3.5-H_1x03_P3.50mm_Horizontal"
+FIVE_VOLT_CAN = ("TJA10", "MCP25", "TCAN10", "MCP2542")   # bus side needs VCC 4.5-5.5 V
+
+
+def _pin_name(name: str) -> str:
+    return re.sub(r"~\{([^}]*)\}", r"\1", name).upper()
+
+
+def _iface_opts(d: Design, kind: str) -> dict:
+    return next((i for i in d.spec.get("interfaces", []) or []
+                 if re.sub(r"[\s_-]", "", str(i.get("type", "")).upper()) == kind), {})
+
+
+def bus_side(d: Design, blk: str, hi: str, lo: str, label: str, opts: dict, split: bool) -> None:
+    """Connector, ESD clamp and termination of a differential field bus."""
+    c = d.circ
+    side = opts.get("edge", "bottom")
+    j = c.add("J", "Connector_Generic:Conn_01x03", f"{label} bus", opts.get("connector_footprint", BUS_TERMINAL_FP), blk)
+    c.connect(hi, (j, "1"))
+    c.connect(lo, (j, "2"))
+    c.connect("GND", (j, "3"))
+    d.edge_parts[j] = side
+    d.note(blk, f"{j}: {label} bus terminal (1 {hi}, 2 {lo}, 3 GND) on the {side} edge")
+    esd = c.add("D", "Power_Protection:NUP2105L", "NUP2105L", "Package_TO_SOT_SMD:SOT-23", blk, MPN="NUP2105LT1G")
+    c.connect(hi, (esd, "1"))
+    c.connect(lo, (esd, "2"))
+    c.connect("GND", (esd, "3"))
+    d.note(blk, f"{esd} NUP2105L at the connector: bus ESD/surge clamp (24 V standoff covers the "
+                "-7..+12 V common-mode range); route the pair through its pads")
+    if not opts.get("termination", True):
+        d.note(blk, f"no termination on this node (termination: false): only the two bus ends get 120R")
+        return
+    if split:
+        mid = f"{label}_SPLIT"
+        d.R(60.4, blk, net_a=hi, net_b=mid)
+        d.R(60.4, blk, net_a=lo, net_b=mid)
+        d.C(4.7e-9, blk, mid, "GND", voltage=50)
+        d.note(blk, "split termination 2 x 60.4R + 4.7n to GND (120R differential, filters common-mode "
+                    "noise); fit only at the two ends of the bus")
+    else:
+        d.R(120, blk, net_a=hi, net_b=lo)
+        d.note(blk, "120R termination across the pair; fit only at the two ends of the bus")
+    if opts.get("bias"):
+        rail = d.interfaces.get("mcu", {}).get("rail", "+3V3")
+        d.R(680, blk, net_a=hi, net_b=rail)
+        d.R(680, blk, net_a=lo, net_b="GND")
+        d.note(blk, "fail-safe bias 680R (A to supply, B to GND): one node per bus")
+
+
+def recipe_can(d: Design, ref: str, entry: dict) -> None:
+    """CAN transceiver: TXD/RXD to the MCU's FDCAN, CANH/CANL to the bus with ESD and termination."""
+    blk = d.circ.parts[ref].block
+    c = d.circ
+    rail = entry.get("supply") or d.interfaces.get("mcu", {}).get("rail", "+3V3")
+    five = c.parts[ref].value.upper().startswith(FIVE_VOLT_CAN)
+    vcc_net = rail
+    if five:
+        vcc_net = next((n for n, v in d.rails.items() if abs(v - 5.0) < 0.3), None)
+        if vcc_net is None:
+            raise DesignError(f"{ref} {c.parts[ref].value}: needs a 5 V supply (none in the design); "
+                              "use SN65HVD230 for 3.3 V only")
+    sym = c.lib().get(c.parts[ref].lib_id)
+    for p in sym.pins:
+        name = _pin_name(p.name)
+        if GROUND_PIN.match(name):
+            c.connect("GND", (ref, p.number))
+        elif name in ("VCC", "VDD"):
+            c.connect(vcc_net, (ref, p.number))
+            d.C(100e-9, blk, vcc_net, "GND", voltage=d.rating(vcc_net))
+        elif name in ("VIO", "VLOGIC", "VIO/NC"):
+            c.connect(rail, (ref, p.number))
+            d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+        elif name in ("TXD", "D", "TX"):
+            c.connect("CAN_TX", (ref, p.number))
+        elif name in ("RXD", "R", "RX"):
+            c.connect("CAN_RX", (ref, p.number))
+        elif name == "CANH":
+            c.connect("CAN_H", (ref, p.number))
+        elif name == "CANL":
+            c.connect("CAN_L", (ref, p.number))
+        elif name in ("S", "STB", "STBY", "RS", "SILENT"):
+            c.connect("GND", (ref, p.number))
+            d.note(blk, f"{ref} {p.name} to GND: normal (high-speed) mode; wire to a GPIO for standby")
+        elif name in ("VREF", "SPLIT", "NC"):
+            c.no_connect(ref, p.number)
+    if d.mcu:
+        try:
+            pins = assign_pins(d, ["FDCAN{n}_TX", "FDCAN{n}_RX"], "CAN")
+            mcu_connect(d, "CAN_TX", *pins["FDCAN{n}_TX"])
+            mcu_connect(d, "CAN_RX", *pins["FDCAN{n}_RX"])
+        except DesignError:
+            pins = assign_pins(d, ["CAN{n}_TX", "CAN{n}_RX"], "CAN")
+            mcu_connect(d, "CAN_TX", *pins["CAN{n}_TX"])
+            mcu_connect(d, "CAN_RX", *pins["CAN{n}_RX"])
+    d.note(blk, f"{ref}: VCC {vcc_net}" + (f", VIO {rail}" if five else "") + "; 100n at each supply pin")
+    d.note(blk, "CAN_H/CAN_L: 120 ohm differential pair, coupled from the connector to the transceiver")
+    bus_side(d, blk, "CAN_H", "CAN_L", "CAN", _iface_opts(d, "CAN"), split=True)
+    d.interfaces.setdefault("CAN", {})["transceiver"] = ref
+
+
+def recipe_rs485(d: Design, ref: str, entry: dict) -> None:
+    """RS-485 transceiver: RO/DI to a USART, DE + /RE to its hardware driver-enable, A/B to the bus."""
+    blk = d.circ.parts[ref].block
+    c = d.circ
+    rail = entry.get("supply") or d.interfaces.get("mcu", {}).get("rail", "+3V3")
+    sym = c.lib().get(c.parts[ref].lib_id)
+    for p in sym.pins:
+        name = _pin_name(p.name)
+        if GROUND_PIN.match(name):
+            c.connect("GND", (ref, p.number))
+        elif name in ("VCC", "VDD"):
+            c.connect(rail, (ref, p.number))
+            d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+        elif name in ("RO", "R"):
+            c.connect("RS485_RX", (ref, p.number))
+        elif name in ("DI", "D"):
+            c.connect("RS485_TX", (ref, p.number))
+        elif name in ("DE", "RE", "/RE"):
+            c.connect("RS485_DE", (ref, p.number))
+        elif name in ("A", "Y"):
+            c.connect("RS485_A", (ref, p.number))
+        elif name in ("B", "Z"):
+            c.connect("RS485_B", (ref, p.number))
+        elif name == "NC":
+            c.no_connect(ref, p.number)
+    d.note(blk, f"{ref}: DE and /RE tied together (driver on = receiver off), driven by the USART's DE "
+                "output (hardware direction control, no software timing)")
+    if d.mcu:
+        for inst in ("USART{n}", "LPUART{n}"):
+            try:
+                pins = assign_pins(d, [inst + "_TX", inst + "_RX", inst + "_DE"], "RS-485")
+                break
+            except DesignError:
+                pins = None
+        if pins is None:
+            raise DesignError(f"{d.circ.parts[d.mcu].value}: no free USART with TX, RX and DE for RS-485")
+        for net, key in (("RS485_TX", "_TX"), ("RS485_RX", "_RX"), ("RS485_DE", "_DE")):
+            k = next(k for k in pins if k.endswith(key))
+            mcu_connect(d, net, *pins[k])
+        # the receiver output floats while /RE is high: a pull-up keeps the UART idle
+        d.R(10e3, blk, net_a="RS485_RX", net_b=rail, tol="5%")
+        d.R(10e3, blk, net_a="RS485_DE", net_b="GND", tol="5%")
+        d.note(blk, "RO 10k pull-up (UART idles high while the receiver is off); DE 10k pull-down "
+                    "(driver off during reset)")
+    d.note(blk, "RS485_A/RS485_B: 120 ohm differential pair, coupled from the connector to the transceiver")
+    bus_side(d, blk, "RS485_A", "RS485_B", "RS485", _iface_opts(d, "RS485"), split=False)
+    d.interfaces.setdefault("RS485", {})["transceiver"] = ref
+
+
 def recipe_generic(d: Design, ref: str, entry: dict) -> None:
     blk = d.circ.parts[ref].block
     c = d.circ
@@ -440,8 +593,8 @@ def recipe_generic(d: Design, ref: str, entry: dict) -> None:
 
 
 RECIPES = {"usb_c": recipe_usb_c, "buck": recipe_buck, "ldo": recipe_ldo, "mcu": recipe_mcu,
-           "i2c_device": recipe_i2c_device, "generic": recipe_generic}
-ORDER = ["usb_c", "buck", "ldo", "mcu", "i2c_device", "generic"]
+           "can": recipe_can, "rs485": recipe_rs485, "i2c_device": recipe_i2c_device, "generic": recipe_generic}
+ORDER = ["usb_c", "buck", "ldo", "mcu", "can", "rs485", "i2c_device", "generic"]
 
 
 # ------------------------------------------------------------------------ interfaces
@@ -516,7 +669,14 @@ def iface_swd(d: Design, spec: dict) -> None:
            else "SWO not used")
 
 
-INTERFACES = {"I2C": iface_i2c, "USB2": iface_usb2, "SWD": iface_swd}
+def iface_bus(d: Design, spec: dict) -> None:
+    kind = re.sub(r"[\s_-]", "", str(spec.get("type", "")).upper())
+    if kind not in d.interfaces:
+        d.warnings.append(f"{kind} interface requested but no {kind} transceiver in the parts list "
+                          f"(add one, e.g. role '{kind} transceiver')")
+
+
+INTERFACES = {"I2C": iface_i2c, "USB2": iface_usb2, "SWD": iface_swd, "CAN": iface_bus, "RS485": iface_bus}
 
 
 def mounting_holes(d: Design) -> None:
@@ -580,7 +740,7 @@ def build_circuit(spec: dict, extra_libs: list[Path] | None = None) -> Design:
             if rname == recipe:
                 RECIPES[recipe](d, ref, e)
     for itf in spec.get("interfaces", []):
-        kind = str(itf.get("type", "")).upper()
+        kind = re.sub(r"[\s_-]", "", str(itf.get("type", "")).upper())
         if kind not in INTERFACES:
             d.warnings.append(f"interface {kind}: not supported yet")
             continue

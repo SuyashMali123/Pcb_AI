@@ -232,6 +232,17 @@ DIELECTRIC = {2: (1.5, 4.5), 4: (0.21, 4.4), 6: (0.21, 4.4), 8: (0.21, 4.4), 10:
 
 
 USB_SKEW_MAX = 1.25
+DRU = """(version 1)
+(rule "outer pours: one spoke (pads also have a plane via)"
+  (layer outer)
+  (constraint min_resolved_spokes 1))
+"""
+# length skew that matters: USB 2.0 high speed ~1.25 mm; CAN and RS-485 bits last 0.1-1 us
+# (metres of track), so a few mm do not matter there
+SKEW_MAX = {"USB": USB_SKEW_MAX, "CAN": 10.0, "RS485": 10.0}
+# differential pairs the designs make: positive net, negative net, target impedance, net class
+PAIR_TYPES = [("USB_D+", "USB_D-", 90.0, "USB"), ("CAN_H", "CAN_L", 120.0, "CAN"),
+              ("RS485_A", "RS485_B", 120.0, "RS485")]
 # EMI: nets whose edges are fast enough that their return current follows the track
 FAST_NET = re.compile(r"USB_D|SCK|SCL|CLK|SWCLK|MCO|OSC|XTAL|SPI|SDIO|ETH|TX|RX|MOSI|MISO|SW_", re.I)
 LAYOUT_WHY = {"decoupling": "decoupling capacitor", "bulk": "bulk capacitor",
@@ -313,19 +324,21 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
     classes = {"Power": {"track": min(target, 0.4), "track_target": target, "clearance": fab["clearance"],
                          "nets": power_nets}}
     diff_pairs = []
-    if "USB_D+" in circ.nets:
+    for pn, nn, z_target, cls_name in PAIR_TYPES:
+        if pn not in circ.nets or nn not in circ.nets:
+            continue
         h, er = DIELECTRIC.get(layers, (1.5, 4.5))
         h, er = float(board.get("dielectric_mm", h)), float(board.get("er", er))
         gap = round(fab["clearance"] + 0.05, 2)       # coupled, and clear of the checks' safety margin
-        w = diff_pair_geometry(90.0, h, er, gap, fab["min_track"]) if h <= 0.5 else None
-        pair = {"p": kn["USB_D+"], "n": kn["USB_D-"], "z_target": 90.0, "gap": gap,
+        w = diff_pair_geometry(z_target, h, er, gap, fab["min_track"]) if h <= 0.5 else None
+        pair = {"p": kn[pn], "n": kn[nn], "z_target": z_target, "gap": gap, "kind": cls_name,
                 "w": w if w else 0.2, "controlled": bool(w)}
         if w:
             pair["z"] = round(diff_impedance(w, gap, h, er), 1)
         pair["dielectric_mm"], pair["er"] = h, er
         diff_pairs.append(pair)
-        classes["USB"] = {"track": pair["w"], "diff_gap": gap, "clearance": fab["clearance"],
-                          "nets": [kn["USB_D+"], kn["USB_D-"]]}
+        classes[cls_name] = {"track": pair["w"], "diff_gap": gap, "clearance": fab["clearance"],
+                             "nets": [kn[pn], kn[nn]]}
     # planes from the stack-up: on 2 layers the bottom is poured with GND (reached by vias) and the
     # top is poured after routing; on 4+ the inner GND/PWR layers are solid planes
     planes = {}
@@ -363,7 +376,8 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         "gnd_net": kn.get("GND", "GND"),
         "critical_nets": sorted(kn[n] for n in circ.nets if n.startswith("SW_")),
         "diff_pairs": diff_pairs,
-        "edge_parts": list(constraints.get("connectors_on_edge", []) or []),
+        "edge_parts": list(constraints.get("connectors_on_edge", []) or []) + list(d.edge_parts),
+        "edge_side": dict(d.edge_parts),
         "hot_parts": hot,
         "rails": sorted({kn[n] for n in circ.nets if n in {"VBUS", *rails}}),
         "reg_inputs": {e["ref"]: kn.get(e.get("input", "VBUS"), e.get("input", "VBUS"))
@@ -488,12 +502,14 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
         pair = next(p for p in plan["diff_pairs"] if p["p"] == dp["p"])
         if not dp.get("ok") and dp.get("reason", "").startswith("fewer than two parts"):
             continue        # e.g. USB-C used for power only: D+/D- just join at the connector
+        if dp.get("ok") and set(dp.get("chain", [])[1:]) <= set(plan.get("esd_parts", [])):
+            continue        # the pair stops at its ESD clamp (no receiver on the board): nothing to match
         if not dp.get("ok"):
             rep.warnings.append(f"{dp['p']}/{dp['n']} not routed as a coupled pair ({dp.get('reason')}); "
                                 "left to the autorouter")
-        elif abs(dp.get("skew_mm", 0)) > USB_SKEW_MAX:
+        elif abs(dp.get("skew_mm", 0)) > SKEW_MAX.get(pair.get("kind"), USB_SKEW_MAX):
             rep.warnings.append(f"{dp['p']}/{dp['n']}: length skew {dp['skew_mm']} mm after matching "
-                                f"(guideline {USB_SKEW_MAX} mm)")
+                                f"(guideline {SKEW_MAX.get(pair.get('kind'), USB_SKEW_MAX)} mm)")
         blocks = {q["ref"]: q["block"] for q in plan["parts"]}
         if not pair["controlled"] and any(blocks.get(r, "").startswith("mcu") for r in dp.get("chain", [])):
             rep.warnings.append(f"{dp['p']}/{dp['n']}: impedance not controlled ({pair['dielectric_mm']} mm to the "
@@ -517,6 +533,9 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
     for net, a, b in placed.get("route_pairs", []):
         keep.setdefault(net, set()).update({a, b})
     strip_plane_nets(Path(plan["dsn"]), set(plan["planes"].values()), keep)
+    # every GND pad also has its own via to the plane, so the outer pours are a second path:
+    # one thermal spoke there is enough when tracks block the others
+    (out_dir / f"{name}.kicad_dru").write_text(DRU, encoding="utf-8")
     pro = out_dir / f"{name}.kicad_pro"
     if not pro.exists():
         pro.write_text(json.dumps({"meta": {"filename": pro.name, "version": 1}}, indent=2) + "\n", encoding="utf-8")
@@ -574,9 +593,10 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
                                 f"({LAYOUT_WHY[it['kind']]}; aim for {it['limit_mm']} mm or less)")
     usb = plan["rules"]["classes"].get("USB", {}).get("nets")
     routed_pair = any(dp.get("ok") for dp in rep.routing.get("diff_pairs", []))
-    if routed_pair:
-        rep.routing["usb_mismatch_mm"] = abs(next(dp for dp in rep.routing["diff_pairs"] if dp.get("ok"))["skew_mm"])
-    elif usb and usb[0] in rep.routing.get("net_length", {}):
+    usb_pair = next((dp for dp in rep.routing.get("diff_pairs", []) if dp.get("ok") and usb and dp["p"] == usb[0]), None)
+    if usb_pair:
+        rep.routing["usb_mismatch_mm"] = abs(usb_pair["skew_mm"])
+    elif usb and not routed_pair and usb[0] in rep.routing.get("net_length", {}):
         lp, ln = rep.routing["net_length"][usb[0]], rep.routing["net_length"].get(usb[1], 0)
         rep.routing["usb_mismatch_mm"] = round(abs(lp - ln), 2)
         # full speed (12 Mbit/s): a few mm do not matter; high speed would need < ~1.5 mm
