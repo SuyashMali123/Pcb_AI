@@ -71,6 +71,45 @@ def pair_keepback(board, plan: dict, clearance: float) -> int:
     return count
 
 
+def void_areas(board, plan: dict) -> list[tuple[float, float, float, float]]:
+    """Courtyards of the parts that must have no plane beneath (magnetics, MagJacks)."""
+    out = []
+    for ref in plan.get("no_plane_under", []):
+        fp = board.FindFootprintByReference(ref)
+        if fp is None:
+            continue
+        cy = fp.GetCourtyard(pcbnew.F_CrtYd)
+        bb = cy.BBox() if cy.OutlineCount() else fp.GetBoundingBox(False)
+        out.append((mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom())))
+    return out
+
+
+def plane_voids(board, plan: dict) -> int:
+    """No copper pour on any layer under transformers / MagJacks (WIZnet, IEEE 802.3 practice):
+    the isolation and the common-mode noise path stay clear of the ground and power planes."""
+    count = 0
+    n = int(plan["board"]["layers"])
+    names = ["F.Cu"] + [f"In{i}.Cu" for i in range(1, n - 1)] + ["B.Cu"]
+    for x0, y0, x1, y1 in void_areas(board, plan):
+        for nm in names:
+            z = pcbnew.ZONE(board)
+            z.SetIsRuleArea(True)
+            z.SetDoNotAllowZoneFills(True)
+            z.SetDoNotAllowTracks(False)
+            z.SetDoNotAllowVias(False)
+            z.SetDoNotAllowPads(False)
+            z.SetDoNotAllowFootprints(False)
+            z.SetLayer(board.GetLayerID(nm))
+            z.SetZoneName("no plane under the magnetics")
+            poly = z.Outline()
+            poly.NewOutline()
+            for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+                poly.Append(MM(x), MM(y))
+            board.Add(z)
+            count += 1
+    return count
+
+
 def stitch(board, plan: dict, gnd) -> int:
     """GND vias along the edge and across the board where they clear everything else."""
     rules = plan["rules"]
@@ -171,6 +210,7 @@ def return_path(board, plan: dict) -> list[dict]:
     for v in board.GetTracks():
         if isinstance(v, pcbnew.PCB_VIA):
             holes.append((mm(v.GetPosition().x), mm(v.GetPosition().y), mm(v.GetWidth()) / 2 + zc + 0.1))
+    voids = void_areas(board, plan)        # planes left out on purpose (magnetics): not a gap
     out: dict[str, dict] = {}
     for t in board.GetTracks():
         if isinstance(t, pcbnew.PCB_VIA) or t.GetNetname() in plane_nets or not t.GetNetname():
@@ -194,7 +234,8 @@ def return_path(board, plan: dict) -> list[dict]:
             x, y = ax + (bx - ax) * s / k, ay + (by - ay) * s / k
             pt = pcbnew.VECTOR2I(MM(x), MM(y))
             ok = any(z.HitTestFilledArea(Ly, pt, 0) for z, Ly in refs) or \
-                any(math.hypot(x - hx, y - hy) < hr for hx, hy, hr in holes)
+                any(math.hypot(x - hx, y - hy) < hr for hx, hy, hr in holes) or \
+                any(v[0] - 0.5 <= x <= v[2] + 0.5 and v[1] - 0.5 <= y <= v[3] + 0.5 for v in voids)
             if ok:
                 close_run()
                 run, run_start = 0.0, None

@@ -68,5 +68,71 @@ class TestCut(unittest.TestCase):
         self.assertIsNone(d._cut([(0, 0), (1, 0)], 1.2, 0))
 
 
+
+class _FakePart:
+    """Just enough of board.Part: two pads at +-0.48 mm along x (rot 0) or y (rot 90)."""
+    def __init__(self, ref, n=2, rot=0, x=0.0, y=0.0):
+        self.ref, self.n_pads, self.rot, self.x, self.y, self.placed = ref, n, rot, x, y, True
+        self.geo = {r: (None, {"1": None, "2": None}) for r in (0, 90, 180, 270)}
+
+    def pad(self, num, x=None, y=None, rot=None):
+        x, y, rot = self.x if x is None else x, self.y if y is None else y, self.rot if rot is None else rot
+        s = -0.48 if num == "1" else 0.48
+        s = -s if rot in (180, 270) else s
+        return (x + s, y) if rot in (0, 180) else (x, y + s)
+
+    def box(self, x=None, y=None, rot=None):
+        x, y, rot = self.x if x is None else x, self.y if y is None else y, self.rot if rot is None else rot
+        return (x - 0.95, y - 0.5, x + 0.95, y + 0.5) if rot in (0, 180) else (x - 0.5, y - 0.95, x + 0.5, y + 0.95)
+
+
+class TestSeriesPairs(unittest.TestCase):
+    def _placer(self, pad_net, parts):
+        b = _import("board")
+        pl = b.Placer.__new__(b.Placer)
+        pl.plan = {"diff_pairs": [{"p": "RX_P", "n": "RX_N"}]}
+        pl.parts, pl.pad_net, pl.obstacles = parts, pad_net, []
+        pl.area = (-50, -50, 50, 50)
+        pl.net_parts = {}
+        for (ref, _n), net in pad_net.items():
+            pl.net_parts.setdefault(net, set()).add(ref)
+        return b, pl
+
+    def test_mates_pair_series_caps_not_terminations(self):
+        pad_net = {("C1", "1"): "RX_P", ("C1", "2"): "RD_P", ("C2", "1"): "RX_N", ("C2", "2"): "RD_N",
+                   ("R1", "1"): "RX_P", ("R1", "2"): "RXT", ("R2", "1"): "RX_N", ("R2", "2"): "RXT"}
+        parts = {r: _FakePart(r) for r in ("C1", "C2", "R1", "R2")}
+        b, pl = self._placer(pad_net, parts)
+        m = pl.series_mates()
+        self.assertEqual(m["C1"]["mate"], "C2")
+        self.assertEqual(m["C1"]["pins"], {"1": "1", "2": "2"})
+        self.assertNotIn("R1", m)                          # both ends on RXT: a termination, not in line
+        self.assertEqual(b._mate_key("/ETH_RD_P"), b._mate_key("/ETH_RD_N"))
+        self.assertNotEqual(b._mate_key("/ETH_RD_P"), b._mate_key("/ETH_RXT"))
+
+    def test_twin_sits_beside_pins_level(self):
+        parts = {"C1": _FakePart("C1"), "C2": _FakePart("C2")}
+        b, pl = self._placer({}, parts)
+        pl.free = lambda box, extra=None: True
+        c, x, y, rot = pl._twin_spot(parts["C1"], 0.0, 0.0, 0, (parts["C2"], {"1": "1", "2": "2"}), [], True, [])
+        self.assertEqual((x, rot), (0.0, 0))               # straight across, same orientation
+        self.assertGreaterEqual(abs(y), 1.0)               # clear of the first part's courtyard
+
+    def test_lane_in_front_of_pair_pins(self):
+        class U(_FakePart):
+            def pad(self, num, x=None, y=None, rot=None):
+                return {"1": (-4.0, -0.25), "2": (-4.0, 0.25)}[num]
+
+            def box(self, x=None, y=None, rot=None):
+                return (-5.0, -5.0, 5.0, 5.0)
+        u = U("U1", n=48)
+        u.geo = {r: (None, {"1": None, "2": None}) for r in (0, 90, 180, 270)}
+        b, pl = self._placer({("U1", "1"): "RX_P", ("U1", "2"): "RX_N"}, {"U1": u})
+        (lane, nets), = pl.pair_lanes()
+        self.assertEqual(nets, {"RX_P", "RX_N"})
+        self.assertAlmostEqual(lane[0], -5.0 - b.LANE_MM)  # out from the left side, where the pins are
+        self.assertAlmostEqual(lane[2], -4.0)
+
+
 if __name__ == "__main__":
     unittest.main()

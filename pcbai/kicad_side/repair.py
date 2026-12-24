@@ -95,10 +95,12 @@ def _points(island) -> list[tuple[float, float, set]]:
 
 
 class Grid:
-    def __init__(self, board, plan, net, x0, y0, x1, y1, tw, layers):
+    def __init__(self, board, plan, net, x0, y0, x1, y1, tw, layers, slack: float = GRID / 2):
         rules = plan["rules"]
         self.board, self.net, self.layers = board, net, layers
-        self.clr = rules["clearance"] + 0.02
+        # cells are tested at their centres: a diagonal step between two free cells can pass up to
+        # half a cell closer to an obstacle's corner, so the margin covers that
+        self.clr = rules["clearance"] + 0.02 + slack
         self.tw = tw
         self.vd, self.vdr = rules["via_diameter"], rules["via_drill"]
         bx0, by0 = 100.0, 100.0
@@ -295,15 +297,76 @@ def _connect(board, plan, net, nets, keep, layers, added) -> tuple[bool, list[di
         tw = min(tw, 0.4)
         x0, x1 = min(pa[0], pb[0]) - MARGIN, max(pa[0], pb[0]) + MARGIN
         y0, y1 = min(pa[1], pb[1]) - MARGIN, max(pa[1], pb[1]) + MARGIN
-        grid = Grid(board, plan, net, x0, y0, x1, y1, tw, layers)
-        starts = _ends(grid, isl[a], layers, None)
-        goals = _ends(grid, isl[b], layers, None)
-        path = grid.search(starts, goals) if starts and goals else None
-        if path is None:
+        drawn = None
+        for slack in (GRID / 2, 0.0):      # safe margin first; a thin one only if checked exactly
+            grid = Grid(board, plan, net, x0, y0, x1, y1, tw, layers, slack)
+            starts = _ends(grid, isl[a], layers, None)
+            goals = _ends(grid, isl[b], layers, None)
+            path = grid.search(starts, goals) if starts and goals else None
+            if path is None:
+                continue
+            drawn = _draw(board, grid, path, nets[net], tw, keep)
+            if slack or _clear(board, drawn, net, plan["rules"]["clearance"]):
+                break
+            for it in drawn:
+                board.Remove(it)
+            drawn = None
+        if drawn is None:
             return False, report, (pa, pb)
-        added += _draw(board, grid, path, nets[net], tw, keep)
+        added += drawn
         report.append({"net": net, "ok": True, "from": _rel(pa), "to": _rel(pb), "cells": len(path)})
     return len(islands(board, net)) < 2, report, None
+
+
+def _seg_seg(ax, ay, bx, by, cx, cy, dx, dy) -> float:
+    def orient(px, py, qx, qy, rx, ry):
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+    if (orient(ax, ay, bx, by, cx, cy) * orient(ax, ay, bx, by, dx, dy) < 0 and
+            orient(cx, cy, dx, dy, ax, ay) * orient(cx, cy, dx, dy, bx, by) < 0):
+        return 0.0
+    return min(_seg_point_dist(ax, ay, bx, by, cx, cy), _seg_point_dist(ax, ay, bx, by, dx, dy),
+               _seg_point_dist(cx, cy, dx, dy, ax, ay), _seg_point_dist(cx, cy, dx, dy, bx, by))
+
+
+def _box_seg(b, ax, ay, bx, by) -> float:
+    if b[0] <= ax <= b[2] and b[1] <= ay <= b[3]:
+        return 0.0
+    edges = [(b[0], b[1], b[2], b[1]), (b[2], b[1], b[2], b[3]), (b[2], b[3], b[0], b[3]), (b[0], b[3], b[0], b[1])]
+    return min(_seg_seg(ax, ay, bx, by, *e) for e in edges)
+
+
+def _clear(board, made, net, clearance) -> bool:
+    """Exact check of new copper against every other net (pads by their bounding box, which is
+    never smaller than the pad): the grid's coarse cells are not trusted when its margin is thin."""
+    pads = [p for fp in board.GetFootprints() for p in fp.Pads() if p.GetNetname() != net]
+    others = [t for t in board.GetTracks() if t.GetNetname() != net]
+    for it in made:
+        if isinstance(it, pcbnew.PCB_VIA):
+            x, y, r = mm(it.GetPosition().x), mm(it.GetPosition().y), mm(it.GetWidth()) / 2
+            segs = [(x, y, x, y, r, None)]
+        else:
+            segs = [(mm(it.GetStart().x), mm(it.GetStart().y), mm(it.GetEnd().x), mm(it.GetEnd().y),
+                     mm(it.GetWidth()) / 2, it.GetLayer())]
+        for ax, ay, bx, by, hw, layer in segs:
+            for p in pads:
+                if layer is not None and not (p.IsOnLayer(layer) or p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH):
+                    continue
+                bb = p.GetBoundingBox()
+                box = (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
+                if _box_seg(box, ax, ay, bx, by) < hw + clearance - 0.001:
+                    return False
+            for t in others:
+                if isinstance(t, pcbnew.PCB_VIA):
+                    tx, ty = mm(t.GetPosition().x), mm(t.GetPosition().y)
+                    if _seg_point_dist(ax, ay, bx, by, tx, ty) < hw + mm(t.GetWidth()) / 2 + clearance - 0.001:
+                        return False
+                    continue
+                if layer is not None and t.GetLayer() != layer:
+                    continue
+                d = _seg_seg(ax, ay, bx, by, mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y))
+                if d < hw + mm(t.GetWidth()) / 2 + clearance - 0.001:
+                    return False
+    return True
 
 
 def _blockers(board, net, pa, pb, margin, protected):
@@ -414,3 +477,58 @@ def _draw(board, grid, path, netinfo, tw, keep):
         keep.append(t)
         made.append(t)
     return made
+
+
+def plane_orphans(board, plan: dict, nets: dict, keep: list) -> list[dict]:
+    """Pads of a plane net that the filled pour does not reach (a part over a plane void, such as
+    a MagJack, or a pin cut off by a keepout): join each to copper of the same net that touches
+    the pour, with a track on the outer layers. Call with the zones filled."""
+    plane_nets = (set(plan.get("planes", {}).values()) | {plan.get("gnd_net", "GND")}) - {None}
+    layers = [pcbnew.F_Cu, pcbnew.B_Cu]
+    report = []
+    for net in sorted(plane_nets):
+        zones = [z for z in board.Zones() if not z.GetIsRuleArea() and z.GetNetname() == net]
+        if not zones or net not in nets:
+            continue
+
+        def on_pour(it) -> bool:
+            pts = [it[3]] + ([it[4]] if it[0] == "track" else [])
+            if it[0] == "pad":       # thermal relief: the pour starts a ring away from the pad
+                r = max(mm(it[2].GetSize().x), mm(it[2].GetSize().y)) / 2 + \
+                    max(mm(z.GetThermalReliefGap()) for z in zones) + 0.15
+                pts += [(it[3][0] + r * math.cos(k * math.pi / 4), it[3][1] + r * math.sin(k * math.pi / 4))
+                        for k in range(8)]
+            for z in zones:
+                for L in z.GetLayerSet().CuStack():
+                    if L not in it[1]:
+                        continue
+                    if any(z.HitTestFilledArea(L, pcbnew.VECTOR2I(MM(x), MM(y)), 0) for x, y in pts):
+                        return True
+            return False
+        for _round in range(12):
+            isl = islands(board, net)
+            fed = [g for g in isl if any(on_pour(it) for it in g)]
+            orphans = [g for g in isl if not any(on_pour(it) for it in g)]
+            if not fed or not orphans:
+                break
+            plane = [it for g in fed for it in g]
+            _d, a, b, pa, pb = _closest([orphans[0], plane])
+            tw = min(plan["rules"]["classes"].get("Power", {}).get("track", plan["rules"]["track"]), 0.4)
+            x0, x1 = min(pa[0], pb[0]) - MARGIN, max(pa[0], pb[0]) + MARGIN
+            y0, y1 = min(pa[1], pb[1]) - MARGIN, max(pa[1], pb[1]) + MARGIN
+            path = None
+            for w in (tw, plan["rules"]["track"]):
+                grid = Grid(board, plan, net, x0, y0, x1, y1, w, layers)
+                near = [it for it in plane if x0 <= it[3][0] <= x1 and y0 <= it[3][1] <= y1]
+                starts = _ends(grid, orphans[0], layers, None)
+                goals = _ends(grid, near, layers, None)
+                path = grid.search(starts, goals) if starts and goals else None
+                if path is not None:
+                    _draw(board, grid, path, nets[net], w, keep)
+                    report.append({"net": net, "ok": True, "plane_feed": True, "from": _rel(pa), "to": _rel(pb)})
+                    break
+            if path is None:
+                report.append({"net": net, "ok": False, "plane_feed": True, "from": _rel(pa), "to": _rel(pb)})
+                break
+            board.BuildConnectivity()
+    return report

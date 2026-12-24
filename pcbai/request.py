@@ -31,6 +31,7 @@ DEFAULT_LDO = "AP2112K-3.3"         # 600 mA, SOT-23-5, VIN/EN/VOUT
 DEFAULT_CAN = "SN65HVD230"          # 3.3 V CAN transceiver, up to 1 Mbit/s (classic CAN)
 DEFAULT_CAN_FD = "TJA1051T-3"       # CAN FD up to 5 Mbit/s, needs 5 V + VIO
 DEFAULT_RS485 = "MAX3485"           # 3.3 V RS-485, 10 Mbit/s
+DEFAULT_ETH = "W5500"               # SPI Ethernet controller: MAC + 10/100 PHY + TCP/IP, 3.3 V
 LDO_FOOTPRINT = "Package_TO_SOT_SMD:SOT-23-5"
 NOT_PARTS = {"USB2", "USB3", "I2C", "I3C", "SPI", "UART", "SWD", "JTAG", "M2", "M3", "M4", "M25", "IPC2221",
              "FR4", "ENIG", "HASL", "RS485", "RS232", "CAN", "LIN", "0402", "0603", "0805", "1206", "JLCPCB",
@@ -179,6 +180,10 @@ def parse_request(text: str, name: str | None = None) -> Request:
         e = add("U", DEFAULT_RS485, "RS-485 transceiver")
         req.notes.append(f"{e['ref']}: RS-485 transceiver {DEFAULT_RS485} (3.3 V, 10 Mbit/s, DE from the USART), "
                          "bus terminal, ESD clamp and 120R termination")
+    if has(r"ethernet|\brj.?45\b|\blan\b|10/100") and "ethernet" not in roles:
+        e = add("U", DEFAULT_ETH, "Ethernet controller")
+        req.notes.append(f"{e['ref']}: Ethernet {DEFAULT_ETH} over SPI (10/100, hardware TCP/IP) with an HR911105A "
+                         "MagJack (transformer and LEDs inside), WIZnet reference circuit")
 
 
     # rails: "3.3 V", "3V3", "1 A"
@@ -244,6 +249,9 @@ def parse_request(text: str, name: str | None = None) -> Request:
     if any(p["role"] == "RS-485 transceiver" for p in parts):
         ifaces.append({"type": "RS485", "termination": not has(r"no termination|without termination"),
                        "edge": "right" if any(p["role"] == "CAN transceiver" for p in parts) else "bottom"})
+    if any(p["role"] == "Ethernet controller" for p in parts):
+        used = {i.get("edge") for i in ifaces}
+        ifaces.append({"type": "ETHERNET", "edge": next(e for e in ("left", "right", "bottom") if e not in used)})
     spec["interfaces"] = ifaces
 
     cons: dict = {}
@@ -258,8 +266,8 @@ def parse_request(text: str, name: str | None = None) -> Request:
     if not parts:
         req.unknown.append("no parts recognised: name them by part number (e.g. STM32G0B1CBT6, SHT40-AD1B)")
     for p in parts:
-        if p["role"] not in ("MCU", "USB-C receptacle") and not re.search(r"buck|ldo|sensor|eeprom|transceiver",
-                                                                          p["role"].lower()):
+        from pcbai.design import recipe_for
+        if p["role"] != "USB-C receptacle" and recipe_for(p["role"]) == "generic":
             req.notes.append(f"{p['ref']} {p['mpn']}: role '{p['role']}' has no recipe; only its power pins will "
                              "be wired, add `connections:` for the rest")
     # nothing part-number-like may vanish: each token is a part, a known non-part, or reported

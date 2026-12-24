@@ -275,6 +275,23 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   its capacitors) so the pair need not cross. Where it must (fixed pinouts on both ends), the
   pair router makes a via crossover at whichever end has room: a via beside the line, the
   bottom layer under the partner, a via beside the pin (none for a through-hole pin);
+- **Ethernet**: name a W5500 or just say "Ethernet" / "RJ45". The recipe follows WIZnet's
+  reference schematic (W5500-Ref-RJ45WithMag): SPI to the MCU plus CS, INT and RESET on GPIOs with
+  10k pull-ups; a ferrite bead from the 3.3 V rail to the analog supply with 6 x 100n + 10u;
+  EXRES1 12.4k 1%, TOCAP 4.7u, 1V2O 10n, RSVD 38-42 to GND; a 25 MHz crystal with 18p loads and 1M;
+  49.9R 1% line terminations, the TX centre tap through 10R with 22n, the RX lines isolated from
+  the jack's centre tap by 6.8n (WIZnet's note for MagJacks); an HR911105A MagJack (transformer,
+  Bob-Smith network and LEDs inside) on a board edge with its shield to GND through 1nF/2kV. No
+  pour on any layer under the jack; its plane pins are joined to the plane with tracks;
+- **any differential pair**: besides USB, CAN and RS-485, every pair of nets whose names differ
+  only in a P/N or +/- suffix (`ETH_TX_P`/`ETH_TX_N`, `LVDS_CLK+`/`LVDS_CLK-`, `MIPI_D0P`/`MIPI_D0N`)
+  is a pair, or list them under `diff_pairs:` (`p`, `n`, `z`, `kind`). Impedance and skew limit
+  by kind: Ethernet 100 ohm / 1.25 mm, LVDS and MIPI 100 ohm / 0.25 mm, HDMI 100 ohm / 0.15 mm,
+  PCIe 85 ohm / 0.13 mm, anything else 100 ohm / 0.5 mm. Series parts on a pair (AC-coupling
+  capacitors, damping resistors) are placed side by side with their pins level, and the pair is
+  routed through them as one; nothing else may sit in the lane where a pair leaves an IC
+  (terminations go beside it), and an IC with several pairs to a connector keeps a routing
+  channel to it;
 - **assembly and test**: a 1.5 mm test pad on every supply rail and ground, labelled on the
   silkscreen with its net (bring-up, production test), and three fiducials near three corners
   (not symmetric) whenever a fine-pitch part (QFN, QFP, 0.5 mm pitch) is on the board, for the
@@ -283,7 +300,9 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   outer layers (0.1 mm grid, 0/45/90 degrees, vias between layers, fab clearance to all other
   copper, keepouts and the edge), and reported. A connection that is boxed in gets rip-up and
   reroute: the other nets' segments in its way come out, it is routed, they are routed again,
-  and if any of them cannot be, everything goes back as it was;
+  and if any of them cannot be, everything goes back as it was. The grid keeps half a cell of
+  extra clearance; only where that leaves no way through is a tighter route tried, and then
+  each new segment is checked against every other net's copper exactly before it is kept;
 - **EMI**: GND pours on both outer layers (kept back from the differential pair so it stays an
   edge-coupled microstrip), GND stitching vias every 4 mm along the board edge and on a 6 mm grid
   wherever they clear everything, and a return-path check that every signal track has a plane
@@ -323,7 +342,11 @@ design does not leave the machine. `--passes N` sets its pass limit, `--no-outpu
 
 What it does not do yet: thermal simulation (the temperatures are estimates; use the datasheet's
 theta_JA where it matters), EMC simulation or pre-compliance (stitching and return paths are
-rules of thumb, not a radiated-emission prediction), pairs other than USB, CAN and RS-485 (Ethernet, LVDS, MIPI), automatic routing of pairs on inner layers (the rules are there, the pair router uses the top layer), blind/buried vias, or any placement judgement the
+rules of thumb, not a radiated-emission prediction), automatic routing of pairs on inner layers
+(the rules are there, the pair router uses the top layer), coupled routing where a pair's pins
+are too crowded (it then goes to the autorouter with a warning, as Ethernet TX/RX on a W5500
+packed next to its jack can), Ethernet PHYs other than the W5500, blind/buried vias, or any
+placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools

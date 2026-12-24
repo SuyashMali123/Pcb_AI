@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import re
 
 try:
     import pcbnew
@@ -136,6 +137,11 @@ def _box_point_dist(b, px, py) -> float:
     dx = max(b[0] - px, 0.0, px - b[2])
     dy = max(b[1] - py, 0.0, py - b[3])
     return math.hypot(dx, dy)
+
+
+def _mate_key(net: str) -> str:
+    """A net name without its P/N or +/- suffix: the two lines of one pair share it."""
+    return re.sub(r"(_?[PN]|[+-])$", "", net)
 
 
 def _seg_seg_dist(ax, ay, bx, by, cx, cy, dx, dy) -> float:
@@ -925,6 +931,33 @@ class PairRouter:
             for pd, fp, pb in self.pads(net):
                 by.setdefault(fp.GetReference(), {"p": [], "n": [], "fp": fp})[k].append((pd, fp, pb))
         parts = [r for r, v in by.items() if v["p"] and v["n"]]
+        # two 2-pin parts side by side, one on each line (series AC-coupling capacitors, series
+        # resistors): together they are one end of the pair
+        lone_p = [r for r, v in by.items() if v["p"] and not v["n"] and v["fp"].GetPadCount() == 2]
+        lone_n = [r for r, v in by.items() if v["n"] and not v["p"] and v["fp"].GetPadCount() == 2]
+
+        def series(r):           # a series part: its other pin is on a net that carries the line on
+            return {q.GetNetname() for q in by[r]["fp"].Pads()} - {P, N}
+
+        def gap(r1, r2):
+            a, b = self.pos(by[r1]["fp"]), self.pos(by[r2]["fp"])
+            return math.hypot(a[0] - b[0], a[1] - b[1])
+        # terminations to one rail or node (both far pins on the same net) are stubs, not the line
+        lone_n = [r for r in lone_n if len(series(r)) == 1]
+        for rp in [r for r in lone_p if len(series(r)) == 1]:
+            far_p = next(iter(series(rp)))
+            cand = sorted((r for r in lone_n if gap(rp, r) <= 3.0 and series(r) != series(rp)
+                           and _mate_key(next(iter(series(r)))) == _mate_key(far_p)),
+                          key=lambda r: gap(rp, r))
+            if not cand:
+                continue
+            rn = cand[0]
+            lone_n.remove(rn)
+            a, b = self.pos(by[rp]["fp"]), self.pos(by[rn]["fp"])
+            name = f"{rp}+{rn}"
+            by[name] = {"p": by[rp]["p"], "n": by[rn]["n"], "fp": by[rp]["fp"],
+                        "center": ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)}
+            parts.append(name)
         conn = ([r for r in parts if r.startswith("J") and len(by[r]["p"]) == 2 and len(by[r]["n"]) == 2]
                 or [r for r in parts if r.startswith("J")])
         if len(parts) < 2:
@@ -958,7 +991,7 @@ class PairRouter:
             # line through the centre, towards the rest of the pair's parts
             cy_ = fp.GetCourtyard(pcbnew.F_CrtYd)
             bb = cy_.BBox() if cy_.OutlineCount() else fp.GetBoundingBox(False)
-            fc = (mm(bb.GetCenter().x), mm(bb.GetCenter().y))
+            fc = by[ref].get("center") or (mm(bb.GetCenter().x), mm(bb.GetCenter().y))
             nx, ny = -(a[1] - b[1]), a[0] - b[0]
             dd = nx * (mid[0] - fc[0]) + ny * (mid[1] - fc[1])
             if abs(dd) < 0.05 * math.hypot(nx, ny):

@@ -69,6 +69,10 @@ def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list
                         + (f"; on stubs: {', '.join(dp['taps'])}" if dp.get("taps") else "")))
         elif dp.get("reason") and not dp["reason"].startswith("fewer than two parts"):
             out.append((f"Differential pair {dp.get('p')}/{dp.get('n')}", WARN, f"not coupled: {dp['reason']}"))
+    if plan.get("no_plane_under"):
+        out.append(("No planes under the magnetics (isolation, common-mode noise)", PASS,
+                    f"{', '.join(plan['no_plane_under'])}: pours kept out on every layer; plane pins "
+                    "fed by tracks"))
     for h in rep.thermal:
         res = {"ok": PASS, "warning": WARN, "error": FAIL}[h.verdict]
         out.append((f"Thermal {h.ref} {h.value}", res,

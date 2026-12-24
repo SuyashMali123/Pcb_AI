@@ -250,11 +250,45 @@ DRU = """(version 1)
 """
 # length skew that matters: USB 2.0 high speed ~1.25 mm; CAN and RS-485 bits last 0.1-1 us
 # (metres of track), so a few mm do not matter there
-SKEW_MAX = {"USB": USB_SKEW_MAX, "CAN": 10.0, "RS485": 10.0}
+SKEW_MAX = {"USB": USB_SKEW_MAX, "CAN": 10.0, "RS485": 10.0, "ETH": 1.25, "LVDS": 0.25, "HDMI": 0.15,
+            "PCIE": 0.13, "MIPI": 0.25, "DIFF": 0.5}
 # differential pairs the designs make: positive net, negative net, target impedance, net class
 PAIR_TYPES = [("USB_D+", "USB_D-", 90.0, "USB"), ("CAN_H", "CAN_L", 120.0, "CAN"),
               ("RS485_A", "RS485_B", 120.0, "RS485")]
-PAIR_CLASSES = [t[3] for t in PAIR_TYPES]
+PAIR_CLASSES = [t[3] for t in PAIR_TYPES] + ["ETH", "LVDS", "HDMI", "PCIE", "MIPI", "DIFF"]
+# any other pair, found by name: X_P/X_N, X+/X-, or P/N after TX/RX/CLK/D<n>; impedance by kind
+PAIR_NAME = [re.compile(r"^(?P<b>.+?)_(?P<s>P|N)$"), re.compile(r"^(?P<b>.+?)(?P<s>\+|-)$"),
+             re.compile(r"^(?P<b>.*(?:TX|RX|TD|RD|CLK|D\d)\w*?)(?P<s>P|N)$")]
+PAIR_KIND = [(re.compile(r"ETH|MDI|RJ45|^T[XD]|^R[XD]", re.I), "ETH", 100.0),
+             (re.compile(r"LVDS", re.I), "LVDS", 100.0), (re.compile(r"HDMI|TMDS", re.I), "HDMI", 100.0),
+             (re.compile(r"PCIE|PCI_E", re.I), "PCIE", 85.0), (re.compile(r"MIPI|CSI|DSI", re.I), "MIPI", 100.0)]
+
+
+def find_pairs(nets, spec: dict) -> list[tuple[str, str, float, str]]:
+    """Differential pairs of a design: the known buses, the spec's diff_pairs:, then any pair of
+    nets whose names differ only in a P/N or +/- suffix."""
+    names = set(nets)
+    out, seen = [], set()
+
+    def add(p, n, z, kind):
+        if p in names and n in names and p not in seen and n not in seen:
+            out.append((p, n, z, kind))
+            seen.update((p, n))
+    for pn, nn, z, kind in PAIR_TYPES:
+        add(pn, nn, z, kind)
+    for dp in spec.get("diff_pairs", []) or []:
+        add(dp["p"], dp["n"], float(dp.get("z", 100)), str(dp.get("kind", "DIFF")).upper())
+    for net in sorted(names):
+        for rx in PAIR_NAME:
+            m = rx.match(net)
+            if not m or m.group("s") not in ("P", "+"):
+                continue
+            mate = net[:m.start("s")] + ("N" if m.group("s") == "P" else "-") + net[m.end("s"):]
+            if mate in names:
+                kind, z = next(((k, z) for r, k, z in PAIR_KIND if r.search(net)), ("DIFF", 100.0))
+                add(net, mate, z, kind)
+            break
+    return out
 # EMI: nets whose edges are fast enough that their return current follows the track
 FAST_NET = re.compile(r"USB_D|SCK|SCL|CLK|SWCLK|MCO|OSC|XTAL|SPI|SDIO|ETH|TX|RX|MOSI|MISO|SW_", re.I)
 LAYOUT_WHY = {"decoupling": "decoupling capacitor", "bulk": "bulk capacitor",
@@ -371,11 +405,12 @@ def pair_on_layer(z: float, geo: tuple, gap0: float, wmin: float) -> dict | None
 def pair_rules(diff_pairs: list[dict]) -> str:
     """KiCad custom rules: each pair class's width and gap on every signal layer, so KiCad's
     router uses the impedance geometry of whichever layer the pair is on and DRC checks it."""
-    out = []
+    out, done = [], set()
     for dp in diff_pairs:
         for lname, g in dp.get("layers", {}).items():
-            if not g:
+            if not g or (dp["kind"], lname) in done:
                 continue
+            done.add((dp["kind"], lname))
             wmax = round(g["w"] * 1.1 + 0.005, 3)
             out.append(f'(rule "{dp["kind"]} {dp["z_target"]:g} ohm on {lname} ({g["model"]})"\n'
                        f'  (layer "{lname}")\n'
@@ -395,7 +430,9 @@ def supply_pins(circ) -> dict[str, list[str]]:
         sym = circ.lib().get(part.lib_id)
         if sym is None:
             continue
-        pins = sorted({p.number for p in sym.pins if p.type == "power_in" and not GROUND_PIN.match(p.name)})
+        # plus pins with the same name as a power input (symbols often type the repeats 'passive')
+        names = {p.name for p in sym.pins if p.type == "power_in" and not GROUND_PIN.match(p.name)}
+        pins = sorted({p.number for p in sym.pins if p.name in names})
         if pins:
             out[ref] = pins
     return out
@@ -431,9 +468,7 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
     classes = {"Power": {"track": min(target, 0.4), "track_target": target, "clearance": fab["clearance"],
                          "nets": power_nets}}
     diff_pairs = []
-    for pn, nn, z_target, cls_name in PAIR_TYPES:
-        if pn not in circ.nets or nn not in circ.nets:
-            continue
+    for pn, nn, z_target, cls_name in find_pairs(circ.nets, spec):
         h, er = DIELECTRIC.get(layers, (1.5, 4.5))
         h, er = float(board.get("dielectric_mm", h)), float(board.get("er", er))
         gap = round(fab["clearance"] + 0.05, 2)       # coupled, and clear of the checks' safety margin
@@ -455,8 +490,11 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
             for ln in ("F.Cu", "B.Cu"):
                 pair["layers"][ln] = {"model": "microstrip", "w": w, "gap": gap, "z": pair["z"]}
         diff_pairs.append(pair)
-        classes[cls_name] = {"track": pair["w"], "diff_gap": gap, "clearance": fab["clearance"],
-                             "nets": [kn[pn], kn[nn]]}
+        if cls_name in classes:                 # several pairs of one kind share its net class
+            classes[cls_name]["nets"] += [kn[pn], kn[nn]]
+        else:
+            classes[cls_name] = {"track": pair["w"], "diff_gap": gap, "clearance": fab["clearance"],
+                                 "nets": [kn[pn], kn[nn]]}
     # planes from the stack-up: on 2 layers the bottom is poured with GND (reached by vias) and the
     # top is poured after routing; on 4+ the inner GND/PWR layers are solid planes
     planes = {}
@@ -496,6 +534,7 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         "diff_pairs": diff_pairs,
         "edge_parts": list(constraints.get("connectors_on_edge", []) or []) + list(d.edge_parts),
         "edge_side": dict(d.edge_parts),
+        "no_plane_under": list(getattr(d, "no_plane_under", [])),
         "hot_parts": hot,
         "rails": sorted({kn[n] for n in circ.nets if n in {"VBUS", *rails}}),
         "reg_inputs": {e["ref"]: kn.get(e.get("input", "VBUS"), e.get("input", "VBUS"))

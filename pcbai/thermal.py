@@ -36,6 +36,7 @@ BUCK_EFFICIENCY = 0.88          # at the rail current, typical for a 5 V -> 3.3 
 BUCK_IC_SHARE = 0.7             # the rest is lost in the inductor and capacitors
 # typical supply current per load (A) when the spec gives none
 LOAD_CURRENT = [(r"^MCU", 0.05), (r"CAN transceiver", 0.07), (r"RS-?485", 0.06),   # bus driven, terminated
+                (r"Ethernet", 0.15),                         # W5500: 132 mA at 100BASE-TX, plus the LEDs
                 (r"sensor", 0.005), (r"EEPROM|flash|memory", 0.005), (r"LED", 0.01)]
 LOAD_DEFAULT = 0.01
 ESTIMATE_MARGIN = 1.5

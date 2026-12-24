@@ -19,6 +19,7 @@ import gc
 import json
 import math
 import os
+import re
 import sys
 
 import pcbnew
@@ -39,6 +40,8 @@ FP_DIRS = [os.environ.get("KICAD10_FOOTPRINT_DIR"), os.environ.get("KICAD9_FOOTP
            "/usr/local/share/kicad/footprints", "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints",
            "C:/Program Files/KiCad/10.0/share/kicad/footprints", "C:/Program Files/KiCad/9.0/share/kicad/footprints"]
 GROUND = {"GND", "GNDA", "GNDD", "GNDPWR"}
+LANE_MM = 2.5         # how far in front of an IC's pair pins other parts stay clear
+LANE_COST = 15.0      # placement cost of a part sitting in such a lane (mm of extra distance)
 
 
 def mm(v: int) -> float:
@@ -135,6 +138,11 @@ class Part:
         return None
 
 
+def _mate_key(net: str) -> str:
+    """A net name without its P/N or +/- suffix: the two lines of one pair share it."""
+    return re.sub(r"(_?[PN]|[+-])$", "", net)
+
+
 def overlaps(a, b, gap: float = SPACING) -> bool:
     return not (a[2] + gap <= b[0] or b[2] + gap <= a[0] or a[3] + gap <= b[1] or b[3] + gap <= a[1])
 
@@ -159,6 +167,33 @@ class Placer:
         self.net_parts: dict[str, set[str]] = {}
         for (ref, _num), net in pad_net.items():
             self.net_parts.setdefault(net, set()).add(ref)
+        self.mates = self.series_mates()
+
+    def series_mates(self) -> dict[str, dict]:
+        """Two-pin parts in series with the two lines of a differential pair (AC-coupling
+        capacitors, damping resistors): ref -> {"mate": the other line's part, "pins": {my pin:
+        mate's pin}}. They are placed side by side, pins level, so the pair stays coupled."""
+        out = {}
+        two = {r: [n for (r2, n) in self.pad_net if r2 == r] for r in self.parts}
+        two = {r: pins for r, pins in two.items() if len(pins) == 2 and len(self.parts[r].geo[0][1]) == 2}
+        for dp in self.plan.get("diff_pairs", []):
+            side = {}
+            for line, other in ((dp["p"], dp["n"]), (dp["n"], dp["p"])):
+                for r, pins in two.items():
+                    nets = [self.pad_net[(r, q)] for q in pins]
+                    if line in nets and other not in nets:
+                        far = nets[1 - nets.index(line)]
+                        if far not in GROUND:
+                            side.setdefault(line, []).append((r, pins, nets, far))
+            for rp, pp, np_, fp_ in side.get(dp["p"], []):
+                for rn, pn, nn, fn in side.get(dp["n"], []):
+                    if rp in out or rn in out or fp_ == fn or _mate_key(fp_) != _mate_key(fn):
+                        continue
+                    a = {np_[i]: pp[i] for i in range(2)}
+                    b = {nn[i]: pn[i] for i in range(2)}
+                    out[rp] = {"mate": rn, "pins": {a[dp["p"]]: b[dp["n"]], a[fp_]: b[fn]}}
+                    out[rn] = {"mate": rp, "pins": {v: k for k, v in out[rp]["pins"].items()}}
+        return out
 
     def nets_of(self, ref: str) -> set[str]:
         return {n for (r, _p), n in self.pad_net.items() if r == ref}
@@ -237,10 +272,18 @@ class Placer:
 
     # clusters ----------------------------------------------------------------
     def best_spot(self, p: Part, targets: list[tuple[tuple[float, float], str]], near: tuple[float, float],
-                  local: list | None, use_area: bool, radius: float = 18.0, pair_ends: list | None = None):
+                  local: list | None, use_area: bool, radius: float = 18.0, pair_ends: list | None = None,
+                  room: tuple | None = None, lane_refs: list | None = None, twin: tuple | None = None):
         """Best (x, y, rot) for p: its pads on each target net close to the target points.
-        pair_ends: [((anchor P pad xy, anchor N pad xy), (my P pad, my N pad))] to keep in order."""
+        pair_ends: [((anchor P pad xy, anchor N pad xy), (my P pad, my N pad))] to keep in order.
+        room: (anchor box, mm): keep that much space from the anchor for the pairs between them.
+        twin: (Part, {my pin: its pin}): the other line's series part, placed beside p, pins level;
+        the result then carries its (x, y, rot) as a fifth item."""
         best = None
+        lanes = self.pair_lanes(lane_refs) if p.n_pads <= 3 else []
+        my_nets = {self.pad_net.get((p.ref, q)) for q in p.geo[0][1]}
+        # only a pair's series parts sit in its lane; terminations and stubs go beside it
+        lanes = [ln for ln, nets in lanes if not (p.ref in self.mates and my_nets & nets)]
         rots = (0, 90, 180, 270)
         step = GRID
         n = int(radius / step)
@@ -264,12 +307,56 @@ class Placer:
                     px, py = p.pad(num, x, y, rot)
                     cost += (t[2] if len(t) > 2 else 1.0) * math.hypot(px - tx, py - ty)
                 cost += 0.05 * (rot % 180 != 0)
+                if lanes:            # keep out of the lanes where other pairs leave an IC
+                    cost += LANE_COST * sum(1 for ln in lanes if overlaps(box, ln, 0.0))
+                if room:             # a channel for the pairs and their series parts
+                    ab = room[0]
+                    gap = max(ab[0] - box[2], box[0] - ab[2], ab[1] - box[3], box[1] - ab[3])
+                    cost += 8.0 * max(0.0, room[1] - gap)
                 if pair_ends:        # keep a differential pair's order (no crossing between the ends)
                     for (ap, an, ac), (pp, pn) in pair_ends:
                         if pair_flips((ap, an), ac, (p.pad(pp, x, y, rot), p.pad(pn, x, y, rot)), p.center(x, y, rot)):
                             cost += 15.0
+                tw = None
+                if twin:
+                    tw = self._twin_spot(p, x, y, rot, twin, local, use_area, lanes)
+                    if tw is None:
+                        continue
+                    cost += tw[0]
                 if best is None or cost < best[0]:
-                    best = (cost, x, y, rot)
+                    best = (cost, x, y, rot) + ((tw[1:],) if tw else ())
+        return best
+
+    def _twin_spot(self, p: Part, x: float, y: float, rot: int, twin: tuple, local, use_area: bool, lanes):
+        """Where the other line's series part goes beside p at (x, y, rot): (cost, x, y, rot)."""
+        q, pins = twin
+        (m1, t1), (m2, t2) = list(pins.items())
+        a, b = p.pad(m1, x, y, rot), p.pad(m2, x, y, rot)
+        L = math.hypot(b[0] - a[0], b[1] - a[1]) or 1.0
+        nx, ny = -(b[1] - a[1]) / L, (b[0] - a[0]) / L
+        bx = p.box(x, y, rot)
+        best = None
+        for qrot in (rot, (rot + 180) % 360):
+            for sgn in (1, -1):
+                for extra in (0.0, 0.25, 0.5):
+                    # level: the twin's pins straight across from p's matching pins
+                    d = abs((bx[2] - bx[0]) * nx) + abs((bx[3] - bx[1]) * ny) + SPACING + extra
+                    cx, cy = x + sgn * nx * d, y + sgn * ny * d
+                    qa, qb = q.pad(t1, cx, cy, qrot), q.pad(t2, cx, cy, qrot)
+                    ea = (a[0] + sgn * nx * d, a[1] + sgn * ny * d)
+                    if math.hypot(qa[0] - ea[0], qa[1] - ea[1]) > 0.3:
+                        continue
+                    box = q.box(cx, cy, qrot)
+                    if overlaps(box, bx, SPACING - 0.01):
+                        continue
+                    if use_area and not self.free(box, local):
+                        continue
+                    if not use_area and any(overlaps(box, o) for o in (local or [])):
+                        continue
+                    c = extra + LANE_COST * sum(1 for ln in lanes if overlaps(box, ln, 0.0))
+                    if best is None or c < best[0]:
+                        best = (c, cx, cy, qrot)
+                    break
         return best
 
     def cluster(self, block_refs: list[str]) -> None:
@@ -316,6 +403,8 @@ class Placer:
                 return (2, 0.0, 0, 0.0, r)
             return (4, -len(shared), -self.parts[r].n_pads, 0.0, r)
         for r in sorted(rest, key=link):
+            if r in members:                # placed already as a series twin
+                continue
             p = self.parts[r]
             targets = []
             for num in p.geo[0][1]:
@@ -375,6 +464,12 @@ class Placer:
                         m = self.parts[others[0]]
                         q = next(q for q in m.geo[m.rot][1] if self.pad_net.get((others[0], q)) == net)
                         targets.append((m.pad(q), num))
+            mate = self.mates.get(r)
+            if mate and mate["mate"] in members:
+                # the other line's series part is down already: sit beside it, pin level with pin
+                m = self.parts[mate["mate"]]
+                targets = [(m.pad(mq), mine, 4.0) for mine, mq in mate["pins"].items()] + \
+                          [(t[0], t[1], 0.5) for t in targets]
             if not targets:
                 targets = [((a.x, a.y), next(iter(p.geo[0][1])))]
             near = (sum(t[0][0] for t in targets) / len(targets), sum(t[0][1] for t in targets) / len(targets))
@@ -385,18 +480,40 @@ class Placer:
                         and r.startswith("U"):
                     ap, an = self.pair_pads(anchor, dp, near)
                     ends.append(((a.pad(ap), a.pad(an), a.center()), (mine[dp["p"]], mine[dp["n"]])))
-            spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, pair_ends=ends)
+            room = None
+            if ends:
+                # pairs from this part to the anchor (a connector): their width plus room for
+                # series and termination parts, so they can run coupled and be length matched
+                mine = {self.pad_net.get((r, q)) for q in p.geo[0][1]}
+                prs = [dp for dp in self.plan.get("diff_pairs", []) if dp["p"] in mine and dp["n"] in mine]
+                need = sum(2 * dp.get("w", 0.2) + dp.get("gap", 0.2) + 0.4 for dp in prs)
+                if len(prs) > 1:
+                    room = (a.box(), need + 1.5)
+            twin = None
+            if mate and mate["mate"] not in members and mate["mate"] in rest:
+                twin = (self.parts[mate["mate"]], mate["pins"])
+            spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, pair_ends=ends, room=room,
+                                  lane_refs=members, twin=twin)
             if spot is None:
-                spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, radius=40, pair_ends=ends)
+                spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, radius=40, pair_ends=ends,
+                                      room=room, lane_refs=members, twin=twin)
             if spot is None:
                 raise SystemExit(f"no room for {r} near {anchor}")
-            _c, x, y, rot = spot
+            _c, x, y, rot = spot[:4]
             p.x, p.y, p.rot = x, y, rot
             if absolute:
                 self.commit(p, x, y, rot)
             else:
                 local_boxes.append(p.box())
             members.append(r)
+            if len(spot) > 4:               # the other line's series part, beside it
+                q = self.parts[mate["mate"]]
+                q.x, q.y, q.rot = spot[4]
+                if absolute:
+                    self.commit(q, q.x, q.y, q.rot)
+                else:
+                    local_boxes.append(q.box())
+                members.append(mate["mate"])
         if absolute:
             return
         # place the whole cluster on the board; if it does not fit as one group, place the
@@ -410,6 +527,29 @@ class Placer:
             raise SystemExit(f"no room for {anchor} ({a.box()[2] - a.box()[0]:.1f} x "
                              f"{a.box()[3] - a.box()[1]:.1f} mm); make the board larger")
         self.cluster(block_refs)
+
+    def pair_lanes(self, also: list | None = None) -> list[tuple[tuple, set[str]]]:
+        """Where differential pairs leave the placed ICs: (the strip in front of each pair's two
+        pins, out to LANE_MM from the courtyard; the pair's nets)."""
+        out = []
+        for dp in self.plan.get("diff_pairs", []):
+            for ref in self.net_parts.get(dp["p"], set()) & self.net_parts.get(dp["n"], set()):
+                q = self.parts[ref]
+                if not (q.placed or ref in (also or [])) or not ref.startswith("U"):
+                    continue
+                pins = [num for num in q.geo[q.rot][1] if self.pad_net.get((ref, num)) in (dp["p"], dp["n"])]
+                pts = [q.pad(num) for num in pins]
+                bx = q.box()
+                xs, ys = [t[0] for t in pts], [t[1] for t in pts]
+                m = 0.35
+                side = min((min(xs) - bx[0], "l"), (bx[2] - max(xs), "r"), (min(ys) - bx[1], "t"),
+                           (bx[3] - max(ys), "b"))[1]          # the courtyard side the pins are on
+                out.append(({"l": (bx[0] - LANE_MM, min(ys) - m, min(xs), max(ys) + m),
+                             "r": (max(xs), min(ys) - m, bx[2] + LANE_MM, max(ys) + m),
+                             "t": (min(xs) - m, bx[1] - LANE_MM, max(xs) + m, min(ys)),
+                             "b": (min(xs) - m, max(ys), max(xs) + m, bx[3] + LANE_MM)}[side],
+                            {dp["p"], dp["n"]}))
+        return out
 
     def _turn(self, members: list[str], k: int) -> dict[str, tuple[float, float, int]]:
         """Member positions with the whole group turned by k degrees (KiCad's sense) about 0,0."""
@@ -1226,10 +1366,22 @@ def remove_dangling(board) -> int:
         zones = [z for z in board.Zones() if not z.GetIsRuleArea()]
         gone = []
         for t in tracks:
-            if t.IsLocked():
-                continue
             if t.GetStart() == t.GetEnd():          # zero length
                 gone.append(t)
+                continue
+            if t.GetLength() < t.GetWidth():
+                # a sliver inside its neighbour's copper with one end on nothing (KiCad's DRC
+                # counts only real ends): it carries no current, remove it even if locked
+                def anchored(e):
+                    return any(p.GetNetCode() == t.GetNetCode() and p.IsOnLayer(t.GetLayer()) and p.HitTest(e)
+                               for p in pads) or any(v.GetNetCode() == t.GetNetCode() and v.HitTest(e) for v in vias) \
+                        or any(o is not t and o.GetNetCode() == t.GetNetCode() and o.GetLayer() == t.GetLayer()
+                               and ((o.GetStart() - e).EuclideanNorm() < 2000 or (o.GetEnd() - e).EuclideanNorm() < 2000)
+                               for o in tracks)
+                if anchored(t.GetStart()) != anchored(t.GetEnd()):
+                    gone.append(t)
+                    continue
+            if t.IsLocked():
                 continue
             for e in (t.GetStart(), t.GetEnd()):
                 net, layer = t.GetNetCode(), t.GetLayer()
@@ -1474,8 +1626,8 @@ def do_import(plan: dict) -> None:
     repaired = repair.repair(board, plan, netmap, _KEEP)
     if any(r.get("ripped_up") for r in repaired):     # ripped segments can leave stubs and T's
         board.BuildConnectivity()
+        t_split += split_t_junctions(board)       # splitting can leave a sliver past the T: then clean
         dangling += remove_dangling(board)
-        t_split += split_t_junctions(board)
     hidden = tidy_silk(board, plan)
     import emi
     gnd = board.FindNet(plan.get("gnd_net", "GND"))
@@ -1502,10 +1654,14 @@ def do_import(plan: dict) -> None:
             for q in fpads:
                 if q.GetNetname() == plan.get("gnd_net", "GND") and q.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
                     q.SetLocalZoneConnection(pcbnew.ZONE_CONNECTION_FULL)
+    voids = emi.plane_voids(board, plan)
     filler = pcbnew.ZONE_FILLER(board)
     filler.Fill(board.Zones())
+    board.BuildConnectivity()
+    fed = repair.plane_orphans(board, plan, netmap, _KEEP)
+    repaired += fed
     stitched = emi.stitch(board, plan, gnd) if gnd is not None else 0
-    if stitched:
+    if stitched or fed:
         filler = pcbnew.ZONE_FILLER(board)
         filler.Fill(board.Zones())
     board.BuildConnectivity()

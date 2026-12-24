@@ -91,6 +91,7 @@ class Design:
     interfaces: dict[str, dict] = field(default_factory=dict)
     block_notes: dict[str, list[str]] = field(default_factory=dict)
     edge_parts: dict[str, str] = field(default_factory=dict)     # ref -> board edge (top/bottom/left/right)
+    no_plane_under: list[str] = field(default_factory=list)      # parts with no plane/pour beneath (magnetics)
 
     # passives -----------------------------------------------------------
     def size_for(self, kind: str, value: float) -> str:
@@ -169,6 +170,7 @@ ROLE_RECIPES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bmcu\b|microcontroller", re.I), "mcu"),
     (re.compile(r"\bcan\b.*transceiver|can.?fd|can bus|\bcan\b", re.I), "can"),
     (re.compile(r"rs.?485|rs.?422", re.I), "rs485"),
+    (re.compile(r"ethernet|\bw5500\b|\bmac\b|\bphy\b", re.I), "ethernet"),
     (re.compile(r"sensor|eeprom|i2c", re.I), "i2c_device"),
 ]
 
@@ -577,6 +579,127 @@ def recipe_rs485(d: Design, ref: str, entry: dict) -> None:
     d.interfaces.setdefault("RS485", {})["transceiver"] = ref
 
 
+GPIO_AVOID = re.compile(r"^P(A1[1-4]|C1[45]|F[0-2])$")      # USB, SWD, 32k crystal, HSE, NRST
+
+
+def free_gpio(d: Design, net: str) -> None:
+    """Wire a net to a free plain GPIO of the MCU (not USB, SWD, oscillator or reset pins)."""
+    sym = d.circ.lib().get(d.circ.parts[d.mcu].lib_id)
+    for pin in sym.pins:
+        name = pin.name.split("/")[0]
+        if re.fullmatch(r"P[A-K]\d+", name) and not GPIO_AVOID.match(name) and pin.number not in d.used_pins \
+                and d.circ.net_of(d.mcu, pin.number) is None:
+            d.used_pins.add(pin.number)
+            d.circ.connect(net, (d.mcu, pin.number))
+            return
+    raise DesignError(f"{d.circ.parts[d.mcu].value}: no free GPIO for {net}")
+
+
+ETH_JACK = ("Connector:RJ45_Hanrun_HR911105A_Horizontal", "Connector_RJ:RJ45_Hanrun_HR911105A_Horizontal",
+            "HR911105A")
+
+
+def recipe_ethernet(d: Design, ref: str, entry: dict) -> None:
+    """WIZnet W5500 (SPI, MAC + PHY) with a MagJack (HR911105A: transformer, Bob-Smith network and
+    LEDs inside), wired as WIZnet's reference schematic 'W5500-Ref-RJ45WithMag' (2015-09-25)."""
+    c = d.circ
+    blk = c.parts[ref].block
+    if not c.parts[ref].value.upper().startswith("W5500"):
+        raise DesignError(f"{ref} {c.parts[ref].value}: the Ethernet recipe covers the W5500 (SPI); "
+                          "for other PHYs connect the pins in 'connections:'")
+    rail = entry.get("supply") or d.interfaces.get("mcu", {}).get("rail", "+3V3")
+    arail = rail + "A"
+    d.rails.setdefault(arail, d.rails.get(rail, 3.3))
+    fb = c.add("FB", "Device:FerriteBead_Small", "120R@100MHz", "Inductor_SMD:L_0603_1608Metric", blk,
+               MPN="HH-1M1608-121JT")
+    c.connect(rail, (fb, "1"))
+    c.connect(arail, (fb, "2"))
+    c.flag_nets.add(arail)              # supplied through the bead: a power flag for ERC
+    sym = c.lib().get(c.parts[ref].lib_id)
+    nets = {"TXP": "ETH_TX_P", "TXN": "ETH_TX_N", "RXP": "ETH_RX_P", "RXN": "ETH_RX_N", "EXRES1": "ETH_EXRES",
+            "TOCAP": "ETH_TOCAP", "1V2O": "ETH_1V2O", "XI/CLKIN": "ETH_XI", "XO": "ETH_XO", "SCS": "ETH_CS",
+            "SCLK": "ETH_SCK", "MISO": "ETH_MISO", "MOSI": "ETH_MOSI", "INT": "ETH_INT", "RST": "ETH_RST",
+            "LINKLED": "ETH_LINK", "ACTLED": "ETH_ACT"}
+    for p in sym.pins:
+        name = _pin_name(p.name)
+        if GROUND_PIN.match(name):
+            c.connect("GND", (ref, p.number))
+        elif name == "AVDD":
+            c.connect(arail, (ref, p.number))
+        elif name == "VDD":
+            c.connect(rail, (ref, p.number))
+        elif name in nets:
+            c.connect(nets[name], (ref, p.number))
+        elif name == "RSVD" and p.number != "23":      # RSVD 38..42 to ground, 23 open (reference)
+            c.connect("GND", (ref, p.number))
+        else:                        # VBG, RSVD 23, DNC, NC, SPDLED, DUPLED, PMODE (pull-ups: all capable)
+            c.no_connect(ref, p.number)
+    for _ in range(6):
+        d.C(100e-9, blk, arail, "GND", voltage=d.rating(arail))
+    d.C(10e-6, blk, arail, "GND", voltage=d.rating(arail))
+    d.C(10e-6, blk, rail, "GND", voltage=d.rating(rail))
+    d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+    d.R(12.4e3, blk, "ETH_EXRES", "GND", tol="1%")
+    d.C(4.7e-6, blk, "ETH_TOCAP", "GND", voltage=10)
+    d.C(10e-9, blk, "ETH_1V2O", "GND", voltage=10)
+    y = c.add("Y", "Device:Crystal_GND24", "25MHz", "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm", blk,
+              Frequency="25MHz", Tolerance="30ppm", Load="18pF")
+    c.connect("ETH_XI", (y, "1"))
+    c.connect("ETH_XO", (y, "3"))
+    c.connect("GND", (y, "2"), (y, "4"))
+    d.C(18e-12, blk, "ETH_XI", "GND", voltage=50)
+    d.C(18e-12, blk, "ETH_XO", "GND", voltage=50)
+    d.R(1e6, blk, "ETH_XI", "ETH_XO", tol="5%")
+    # line side: TX 49.9R to the analog rail, centre tap through 10R with 22n; RX 49.9R to a 10n
+    # node, the RX lines isolated from the jack's centre tap by 6.8n (WIZnet's note for MagJacks)
+    d.R(49.9, blk, "ETH_TX_P", arail)
+    d.R(49.9, blk, "ETH_TX_N", arail)
+    d.R(10, blk, arail, "ETH_CT")
+    d.C(22e-9, blk, "ETH_CT", "GND", voltage=d.rating(arail))
+    d.R(49.9, blk, "ETH_RX_P", "ETH_RXT")
+    d.R(49.9, blk, "ETH_RX_N", "ETH_RXT")
+    d.C(10e-9, blk, "ETH_RXT", "GND", voltage=d.rating(arail))
+    d.C(6.8e-9, blk, "ETH_RX_P", "ETH_RD_P", voltage=50)
+    d.C(6.8e-9, blk, "ETH_RX_N", "ETH_RD_N", voltage=50)
+    opts = _iface_opts(d, "ETHERNET") or _iface_opts(d, "ETH")
+    lib_id, fp, mpn = ETH_JACK
+    j = c.add("J", lib_id, "RJ45 MagJack", opts.get("connector_footprint", fp), blk, MPN=mpn)
+    for pin, net in (("1", "ETH_TX_P"), ("2", "ETH_TX_N"), ("3", "ETH_RD_P"), ("6", "ETH_RD_N"), ("4", "ETH_CT"),
+                     ("5", rail), ("8", "ETH_SHIELD"), ("SH", "ETH_SHIELD"), ("9", rail), ("12", rail)):
+        c.connect(net, (j, pin))
+    c.no_connect(j, "7")
+    d.R(330, blk, "ETH_LINK_K", "ETH_LINK", tol="5%")
+    d.R(330, blk, "ETH_ACT_K", "ETH_ACT", tol="5%")
+    c.connect("ETH_LINK_K", (j, "10"))
+    c.connect("ETH_ACT_K", (j, "11"))
+    cap = d.C(1e-9, blk, "ETH_SHIELD", "GND")
+    c.parts[cap].footprint = "Capacitor_SMD:C_1206_3216Metric"
+    c.parts[cap].fields["Voltage"] = "2kV"
+    c.flag_nets.add("ETH_SHIELD")
+    side = opts.get("edge", "left")
+    d.edge_parts[j] = side
+    d.note(blk, f"{j} HR911105A MagJack on the {side} edge: transformer, 75R Bob-Smith network, 1000pF "
+                "and LEDs inside (green = link, yellow = activity, active low through 330R)")
+    d.note(blk, f"{fb}: ferrite bead from {rail} to {arail} (analog supply, as in WIZnet's reference); "
+                "AVDD: 6 x 100n + 10u, VDD: 10u + 100n")
+    d.note(blk, "EXRES1 12.4k 1%, TOCAP 4.7u, 1V2O 10n; 25 MHz crystal (<= 50 ppm) with 18p + 18p and 1M")
+    d.note(blk, "ETH_TX/ETH_RX/ETH_RD: 100 ohm pairs, equal length; no planes under the jack and "
+                "magnetics; shield to chassis, 1nF/2kV to GND")
+    d.interfaces.setdefault("ETH", {})["controller"] = ref
+    d.no_plane_under.append(j)
+    if d.mcu:
+        pins = assign_pins(d, ["SPI{n}_SCK", "SPI{n}_MISO", "SPI{n}_MOSI"], "Ethernet SPI")
+        for net, key in (("ETH_SCK", "_SCK"), ("ETH_MISO", "_MISO"), ("ETH_MOSI", "_MOSI")):
+            mcu_connect(d, net, *pins[next(k for k in pins if k.endswith(key))])
+        for net in ("ETH_CS", "ETH_INT", "ETH_RST"):
+            free_gpio(d, net)
+        d.R(10e3, blk, "ETH_RST", rail, tol="5%")
+        d.R(10e3, blk, "ETH_INT", rail, tol="5%")
+        d.R(10e3, blk, "ETH_CS", rail, tol="5%")
+        d.note(blk, "SPI to the MCU (mode 0/3, up to 80 MHz); CS, INT and RESET on GPIOs with 10k "
+                    "pull-ups (W5500 stays deselected and out of reset while the MCU boots)")
+
+
 def recipe_generic(d: Design, ref: str, entry: dict) -> None:
     blk = d.circ.parts[ref].block
     c = d.circ
@@ -593,8 +716,9 @@ def recipe_generic(d: Design, ref: str, entry: dict) -> None:
 
 
 RECIPES = {"usb_c": recipe_usb_c, "buck": recipe_buck, "ldo": recipe_ldo, "mcu": recipe_mcu,
-           "can": recipe_can, "rs485": recipe_rs485, "i2c_device": recipe_i2c_device, "generic": recipe_generic}
-ORDER = ["usb_c", "buck", "ldo", "mcu", "can", "rs485", "i2c_device", "generic"]
+           "can": recipe_can, "rs485": recipe_rs485, "ethernet": recipe_ethernet, "i2c_device": recipe_i2c_device,
+           "generic": recipe_generic}
+ORDER = ["usb_c", "buck", "ldo", "mcu", "can", "rs485", "ethernet", "i2c_device", "generic"]
 
 
 # ------------------------------------------------------------------------ interfaces
@@ -671,12 +795,14 @@ def iface_swd(d: Design, spec: dict) -> None:
 
 def iface_bus(d: Design, spec: dict) -> None:
     kind = re.sub(r"[\s_-]", "", str(spec.get("type", "")).upper())
+    kind = {"ETHERNET": "ETH"}.get(kind, kind)
     if kind not in d.interfaces:
         d.warnings.append(f"{kind} interface requested but no {kind} transceiver in the parts list "
                           f"(add one, e.g. role '{kind} transceiver')")
 
 
-INTERFACES = {"I2C": iface_i2c, "USB2": iface_usb2, "SWD": iface_swd, "CAN": iface_bus, "RS485": iface_bus}
+INTERFACES = {"I2C": iface_i2c, "USB2": iface_usb2, "SWD": iface_swd, "CAN": iface_bus, "RS485": iface_bus,
+              "ETHERNET": iface_bus, "ETH": iface_bus}
 
 
 def mounting_holes(d: Design) -> None:
