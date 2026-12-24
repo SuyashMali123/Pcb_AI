@@ -169,6 +169,10 @@ def set_routing_layers(dsn: Path, unused: list[str], drop_planes: bool = False) 
     route on those). With `drop_planes` the plane outlines are removed too: Freerouting 1.9 skips
     plane nets' remaining short hops on boards with inner signal layers when it knows the planes."""
     text = dsn.read_text(encoding="utf-8")
+    # differential pairs stay on the outer layers in the autorouter: it cannot change the width
+    # per layer, and the outer geometry is the one the net class carries
+    for cls in PAIR_CLASSES:
+        text = re.sub(r"(\(class " + cls + r"\b[^()]*\(circuit)", r"\1\n        (use_layer F.Cu B.Cu)", text)
     for lname in unused:
         text = re.sub(r"(\(layer " + re.escape(lname) + r"\s*\(type )signal\)", r"\1power)", text)
     if drop_planes:
@@ -228,7 +232,14 @@ def power_track_width(amps: float, rise_c: float = 10.0, oz: float = 1.0) -> flo
 # dielectric between the top layer and the first plane (mm) and its permittivity, by layer count:
 # JLCPCB's standard 1.6 mm stack-ups (JLC04161H-7628: 0.21 mm 7628 prepreg). Set
 # board.dielectric_mm / board.er in the spec for another fab.
-DIELECTRIC = {2: (1.5, 4.5), 4: (0.21, 4.4), 6: (0.21, 4.4), 8: (0.21, 4.4), 10: (0.21, 4.4)}
+# dielectric between consecutive copper layers (mm), 1.6 mm boards. 2 and 4 layers: JLCPCB's
+# standard stack-ups (4 layers: 7628 prepreg 0.2104 mm, 1.065 mm core). 6-10 layers: a generic
+# symmetric 1.6 mm build; put the fab's real stack-up in the spec (board.dielectrics_mm, board.er)
+DIELECTRICS = {2: [1.5], 4: [0.2104, 1.065, 0.2104], 6: [0.2, 0.3, 0.4, 0.3, 0.2],
+               8: [0.19] * 7, 10: [0.14] * 9}
+ER = {2: 4.5, 4: 4.4, 6: 4.3, 8: 4.3, 10: 4.3}
+COPPER_T = 0.035
+DIELECTRIC = {n: (d[0], ER[n]) for n, d in DIELECTRICS.items()}     # outer layer: h to the plane, er
 
 
 USB_SKEW_MAX = 1.25
@@ -243,6 +254,7 @@ SKEW_MAX = {"USB": USB_SKEW_MAX, "CAN": 10.0, "RS485": 10.0}
 # differential pairs the designs make: positive net, negative net, target impedance, net class
 PAIR_TYPES = [("USB_D+", "USB_D-", 90.0, "USB"), ("CAN_H", "CAN_L", 120.0, "CAN"),
               ("RS485_A", "RS485_B", 120.0, "RS485")]
+PAIR_CLASSES = [t[3] for t in PAIR_TYPES]
 # EMI: nets whose edges are fast enough that their return current follows the track
 FAST_NET = re.compile(r"USB_D|SCK|SCL|CLK|SWCLK|MCO|OSC|XTAL|SPI|SDIO|ETH|TX|RX|MOSI|MISO|SW_", re.I)
 LAYOUT_WHY = {"decoupling": "decoupling capacitor", "bulk": "bulk capacitor",
@@ -276,6 +288,100 @@ def diff_pair_geometry(z: float, h: float, er: float, gap: float, wmin: float, w
         else:
             hi = mid
     return round((lo + hi) / 2, 2)
+
+
+def stripline_z0(w: float, h1: float, h2: float, er: float, t: float = COPPER_T) -> float:
+    """Stripline impedance (ohm) between two planes h1 and h2 away: IPC-2141 symmetric stripline
+    for each plane spacing, combined in parallel for an off-centre trace (Wadell)."""
+    def sym(h):
+        return 60.0 / math.sqrt(er) * math.log(1.9 * (2 * h + t) / (0.8 * w + t))
+    z1, z2 = sym(h1), sym(h2)
+    return 2 * z1 * z2 / (z1 + z2)
+
+
+def stripline_diff(w: float, gap: float, h1: float, h2: float, er: float, t: float = COPPER_T) -> float:
+    """IPC-2141 edge-coupled stripline differential impedance (ohm)."""
+    b = h1 + h2 + t
+    return 2 * stripline_z0(w, h1, h2, er, t) * (1 - 0.374 * math.exp(-2.9 * gap / b))
+
+
+def _solve_width(zfun, z: float, wmin: float, wmax: float = 0.6):
+    if zfun(wmax) > z or zfun(wmin) < z:
+        return None
+    lo, hi = wmin, wmax
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if zfun(mid) > z:
+            lo = mid
+        else:
+            hi = mid
+    return round((lo + hi) / 2, 2)
+
+
+def layer_heights(layers: int, board: dict) -> dict[str, tuple]:
+    """For every signal layer: ('microstrip', h) or ('stripline', h1, h2), plus er."""
+    roles = STACKUPS[layers]
+    names = copper_layers(layers)
+    d = [float(x) for x in board.get("dielectrics_mm", DIELECTRICS[layers])]
+    if len(d) != layers - 1:
+        raise PcbError(f"board.dielectrics_mm needs {layers - 1} values for {layers} layers")
+    er = float(board.get("er", ER[layers]))
+
+    def gap(i, j):                     # dielectric + copper between layer i and layer j (i < j)
+        return sum(d[i:j]) + (j - i - 1) * COPPER_T
+    out = {}
+    for i, (name, role) in enumerate(zip(names, roles)):
+        if role != "SIG":
+            continue
+        planes = [j for j, r in enumerate(roles) if r != "SIG"]
+        above = [j for j in planes if j < i]
+        below = [j for j in planes if j > i]
+        if i in (0, layers - 1):
+            j = below[0] if i == 0 else above[-1]
+            out[name] = ("microstrip", gap(min(i, j), max(i, j)), er)
+        elif above and below:
+            out[name] = ("stripline", gap(above[-1], i), gap(i, below[0]), er)
+        else:
+            j = (above or below)[-1 if above else 0]
+            out[name] = ("microstrip", gap(min(i, j), max(i, j)), er)      # embedded, one plane
+    return out
+
+
+def pair_on_layer(z: float, geo: tuple, gap0: float, wmin: float) -> dict | None:
+    """Width and gap for differential impedance z on one layer; widens the gap if needed."""
+    for g in (gap0, 0.25, 0.3, 0.4, 0.5):
+        g = max(g, gap0)
+        if geo[0] == "microstrip":
+            h, er = geo[1], geo[2]
+            if h > 0.5:
+                return None
+            w = _solve_width(lambda w: diff_impedance(w, g, h, er), z, wmin)
+            if w:
+                return {"model": "microstrip", "w": w, "gap": round(g, 2), "z": round(diff_impedance(w, g, h, er), 1)}
+        else:
+            h1, h2, er = geo[1], geo[2], geo[3]
+            w = _solve_width(lambda w: stripline_diff(w, g, h1, h2, er), z, wmin)
+            if w:
+                return {"model": "stripline", "w": w, "gap": round(g, 2),
+                        "z": round(stripline_diff(w, g, h1, h2, er), 1)}
+    return None
+
+
+def pair_rules(diff_pairs: list[dict]) -> str:
+    """KiCad custom rules: each pair class's width and gap on every signal layer, so KiCad's
+    router uses the impedance geometry of whichever layer the pair is on and DRC checks it."""
+    out = []
+    for dp in diff_pairs:
+        for lname, g in dp.get("layers", {}).items():
+            if not g:
+                continue
+            wmax = round(g["w"] * 1.1 + 0.005, 3)
+            out.append(f'(rule "{dp["kind"]} {dp["z_target"]:g} ohm on {lname} ({g["model"]})"\n'
+                       f'  (layer "{lname}")\n'
+                       f'  (condition "A.NetClass == \'{dp["kind"]}\'")\n'
+                       f'  (constraint track_width (opt {g["w"]}mm) (max {wmax}mm))\n'
+                       f'  (constraint diff_pair_gap (opt {g["gap"]}mm)))')
+    return "\n".join(out) + ("\n" if out else "")
 
 
 def supply_pins(circ) -> dict[str, list[str]]:
@@ -336,6 +442,17 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         if w:
             pair["z"] = round(diff_impedance(w, gap, h, er), 1)
         pair["dielectric_mm"], pair["er"] = h, er
+        # the geometry on every signal layer (outer microstrip, inner stripline) for KiCad's rules
+        heights = layer_heights(layers, {**board, **({"dielectrics_mm": board["dielectrics_mm"]}
+                                                   if "dielectrics_mm" in board else {})})
+        if "dielectric_mm" in board and "dielectrics_mm" not in board:
+            for ln in ("F.Cu", "B.Cu"):
+                if ln in heights:
+                    heights[ln] = ("microstrip", h, er)
+        pair["layers"] = {ln: pair_on_layer(z_target, geo, gap, fab["min_track"]) for ln, geo in heights.items()}
+        if w:                                          # outer layers: the routed geometry itself
+            for ln in ("F.Cu", "B.Cu"):
+                pair["layers"][ln] = {"model": "microstrip", "w": w, "gap": gap, "z": pair["z"]}
         diff_pairs.append(pair)
         classes[cls_name] = {"track": pair["w"], "diff_gap": gap, "clearance": fab["clearance"],
                              "nets": [kn[pn], kn[nn]]}
@@ -535,7 +652,7 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
     strip_plane_nets(Path(plan["dsn"]), set(plan["planes"].values()), keep)
     # every GND pad also has its own via to the plane, so the outer pours are a second path:
     # one thermal spoke there is enough when tracks block the others
-    (out_dir / f"{name}.kicad_dru").write_text(DRU, encoding="utf-8")
+    (out_dir / f"{name}.kicad_dru").write_text(DRU + pair_rules(plan.get("diff_pairs", [])), encoding="utf-8")
     pro = out_dir / f"{name}.kicad_pro"
     if not pro.exists():
         pro.write_text(json.dumps({"meta": {"filename": pro.name, "version": 1}}, indent=2) + "\n", encoding="utf-8")

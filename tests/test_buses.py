@@ -99,5 +99,35 @@ class TestPairGeometry(unittest.TestCase):
         self.assertEqual({i["type"] for i in r.spec["interfaces"]} >= {"CAN", "RS485"}, True)
 
 
+class TestStripline(unittest.TestCase):
+    def test_impedance(self):
+        from pcbai.pcb import stripline_diff, stripline_z0
+        # centred 0.1 mm trace between planes 0.2 mm away, er 4.3: ~57 ohm single, ~103 ohm pair
+        self.assertAlmostEqual(stripline_z0(0.1, 0.2, 0.2, 4.3), 57.1, delta=0.5)
+        self.assertAlmostEqual(stripline_diff(0.1, 0.2, 0.2, 0.2, 4.3), 102.9, delta=0.5)
+        # off-centre: closer to one plane lowers the impedance
+        self.assertLess(stripline_z0(0.1, 0.15, 0.4, 4.3), stripline_z0(0.1, 0.275, 0.275, 4.3))
+
+    def test_layers_and_rules(self):
+        from pcbai.pcb import layer_heights, pair_on_layer, pair_rules, set_routing_layers
+        h = layer_heights(6, {})
+        self.assertEqual(set(h), {"F.Cu", "In2.Cu", "B.Cu"})
+        self.assertEqual(h["In2.Cu"][0], "stripline")
+        self.assertAlmostEqual(h["In2.Cu"][1], 0.3)                    # In1 (GND) to In2
+        self.assertAlmostEqual(h["In2.Cu"][2], 0.4)                    # In2 to In3 (PWR)
+        g = pair_on_layer(90, h["In2.Cu"], 0.2, 0.1)
+        self.assertEqual(g["model"], "stripline")
+        self.assertAlmostEqual(g["z"], 90, delta=3)
+        self.assertLess(g["w"], pair_on_layer(90, h["F.Cu"], 0.2, 0.1)["w"])   # narrower inside
+        rules = pair_rules([{"kind": "USB", "z_target": 90.0, "layers": {"In2.Cu": g}}])
+        self.assertIn('(layer "In2.Cu")', rules)
+        self.assertIn("A.NetClass == 'USB'", rules)
+        with tempfile.TemporaryDirectory() as tmp:
+            dsn = Path(tmp) / "t.dsn"
+            dsn.write_text("(class USB /USB_D+ /USB_D-\n      (circuit\n        (use_via x)\n      )\n)")
+            set_routing_layers(dsn, [])
+            self.assertIn("(use_layer F.Cu B.Cu)", dsn.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

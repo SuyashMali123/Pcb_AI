@@ -168,6 +168,23 @@ def write_review(d, rep, path: Path, erc_errors: int = 0, erc_warnings: int = 0,
         lines.append(f"| {label} | {'**' + res + '**' if res != PASS else res} | {det.replace('|', '/')} |")
     if rep.problems:
         lines += ["", "## Problems", ""] + [f"- {p}" for p in rep.problems]
+    pairs = [dp for dp in plan.get("diff_pairs", []) if dp.get("layers")]
+    if pairs:
+        b = plan.get("board", {})
+        lines += ["", "## Impedance per layer", "",
+                  "Width / gap for each pair on every signal layer (outer: IPC-2141 microstrip; inner: "
+                  "stripline between its planes). These are KiCad design rules on the board: its router uses "
+                  "them on whichever layer a pair goes, and DRC flags a wrong width. Dielectrics assumed: "
+                  f"{d.spec.get('board', {}).get('dielectrics_mm', 'the standard build for ' + str(b.get('layers')) + ' layers')}"
+                  " (set `board.dielectrics_mm` / `board.er` from the fab's stack-up).", "",
+                  "| Pair | Target | " + " | ".join(pairs[0]["layers"]) + " |",
+                  "|---|---|" + "---|" * len(pairs[0]["layers"])]
+        for dp in pairs:
+            cells = []
+            for ln in pairs[0]["layers"]:
+                g = dp["layers"].get(ln)
+                cells.append(f"{g['w']} / {g['gap']} mm ({g['z']:g})" if g else "below min. track: keep on outer layers")
+            lines.append(f"| {dp['p'].strip('/')}/{dp['n'].strip('/')} | {dp['z_target']:g} ohm | " + " | ".join(cells) + " |")
     lines += ["", "## Needs a human look", ""] + [f"- [ ] {i}" for i in human_list(d, rep)]
     notes = d.circ.block_notes
     if notes:

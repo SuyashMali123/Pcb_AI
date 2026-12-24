@@ -234,6 +234,14 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   length-matched with 45-degree bumps on the shorter track (example: skew 0.0 mm, guideline
   1.25 mm). On 2 layers the impedance cannot be controlled (1.5 mm to the plane) and the report
   says so. What does not fit is rolled back and left to the autorouter;
+- **impedance on every layer**: the stack-up's dielectrics (JLCPCB's standard 2/4-layer builds,
+  a generic symmetric 1.6 mm build for 6-10 layers, or `board.dielectrics_mm` / `board.er` from
+  your fab) give each pair's width and gap on every signal layer: IPC-2141 microstrip outside,
+  stripline between the two nearest planes inside (offset striplines combined in parallel).
+  They go into the board as KiCad design rules per layer and net class, so KiCad's router uses
+  the right geometry on whichever layer a pair is moved to and DRC flags a wrong width (e.g. USB
+  on 8 layers: 0.27 / 0.2 mm outside, 0.13 / 0.2 mm inside). The autorouter keeps pairs on the
+  outer layers (it cannot change width per layer); the review lists the table;
 - **CAN and RS-485**: name a transceiver (SN65HVD230, TJA1051T-3, MCP2562, MAX3485, THVD1450...)
   or just say "CAN bus" / "RS-485". The recipe wires TXD/RXD to the MCU's FDCAN (RS-485: TX, RX
   and the USART's hardware DE to DE + /RE, with RO pull-up and DE pull-down), 5 V transceivers
@@ -298,7 +306,7 @@ design does not leave the machine. `--passes N` sets its pass limit, `--no-outpu
 
 What it does not do yet: thermal simulation (the temperatures are estimates; use the datasheet's
 theta_JA where it matters), EMC simulation or pre-compliance (stitching and return paths are
-rules of thumb, not a radiated-emission prediction), pairs other than USB, CAN and RS-485 (Ethernet, LVDS, MIPI), impedance for inner-layer (stripline) routing, or any placement judgement the
+rules of thumb, not a radiated-emission prediction), pairs other than USB, CAN and RS-485 (Ethernet, LVDS, MIPI), automatic routing of pairs on inner layers (the rules are there, the pair router uses the top layer), blind/buried vias, or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools
