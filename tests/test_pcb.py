@@ -3,8 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pcbai.pcb import (FABS, _move_net_to_default_class, footprint_internal, strip_plane_nets,
-                       summarize_drc)
+from pcbai.pcb import (FABS, STACKUPS, _move_net_to_default_class, copper_layers, footprint_internal,
+                       set_routing_layers, strip_plane_nets, summarize_drc)
 
 DSN = """(pcb x
   (network
@@ -52,6 +52,31 @@ class TestDsn(unittest.TestCase):
         self.assertIn('(class kicad_default "/USB_D-" /A', out)
 
 
+class TestStackups(unittest.TestCase):
+    def test_every_signal_layer_has_a_plane_beside_it(self):
+        for n, roles in STACKUPS.items():
+            self.assertEqual(len(roles), n)
+            self.assertEqual(len(copper_layers(n)), n)
+            if n == 2:
+                continue
+            self.assertEqual(roles.count("PWR"), 1)
+            for i, r in enumerate(roles):
+                if r == "SIG":
+                    near = roles[max(0, i - 1):i] + roles[i + 1:i + 2]
+                    self.assertTrue({"GND", "PWR"} & set(near), (n, i))
+
+    def test_routing_layers_in_dsn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "b.dsn"
+            f.write_text("(layer In2.Cu\n  (type signal)\n)\n(layer F.Cu\n  (type signal)\n)\n"
+                         "(plane GND (polygon In1.Cu 0  0 0  1 1))\n", encoding="utf-8")
+            set_routing_layers(f, ["In2.Cu"], drop_planes=True)
+            t = f.read_text(encoding="utf-8")
+        self.assertIn("(layer In2.Cu\n  (type power)", t)
+        self.assertIn("(layer F.Cu\n  (type signal)", t)
+        self.assertNotIn("(plane", t)
+
+
 class TestDrc(unittest.TestCase):
     def v(self, typ, a, b, sev="error"):
         return {"type": typ, "severity": sev, "items": [{"description": a}, {"description": b}]}
@@ -94,6 +119,21 @@ class TestBoardEndToEnd(unittest.TestCase):
         for key in ("violations", "unconnected", "parity"):
             self.assertEqual(rep.drc[key]["errors"], 0, (key, rep.drc))
         self.assertGreater(rep.routing["tracks"], 50)
+
+    def test_six_layer_board_is_clean(self):
+        from pcbai.design import build_circuit, load_spec
+        from pcbai.pcb import build_pcb
+        from pcbai.schematic import write_schematic
+        spec = load_spec(Path("designs/example/spec.yaml"))
+        spec["board"]["layers"], spec["fab"], spec["name"] = 6, "jlcpcb_multilayer", "six"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            d = build_circuit(spec)
+            sch = write_schematic(d.circ, out / "six.kicad_sch")
+            rep = build_pcb(d, out, "six", sch, outputs=False)
+        for key in ("violations", "unconnected", "parity"):
+            self.assertEqual(rep.drc[key]["errors"], 0, (key, rep.drc))
+        self.assertIn("In2.Cu", rep.routing["gnd_poured"] + rep.routing["routing_layers"])
 
     def test_two_layer_request_is_clean(self):
         from pcbai.design import build_circuit

@@ -54,6 +54,16 @@ class TestRequest(unittest.TestCase):
         self.assertTrue(any(u.startswith("XQZ9999ABC") for u in r.unknown))
         self.assertTrue(any("pcbai part" in u for u in r.unknown))
 
+    def test_layer_counts(self):
+        r = self.parse("8 layer 60x50 mm board with STM32G031K8T6")
+        b = r.spec["board"]
+        self.assertEqual((b["layers"], b["stackup"]), (8, "SIG-GND-SIG-PWR-GND-SIG-GND-SIG"))
+        self.assertEqual(r.spec["fab"], "jlcpcb_multilayer")
+        for asked, got in ((5, 6), (12, 10), (10, 10)):
+            r = self.parse(f"{asked}-layer 50x40 mm board with STM32G031K8T6")
+            self.assertEqual(r.spec["board"]["layers"], got)
+            self.assertEqual(asked != got, any("not a supported stack-up" in n for n in r.notes))
+
     def test_not_parts(self):
         r = self.parse("2 layer 40x30 mm, STM32G031K8T6, I2C, SWD, M3 holes, 0603, 3V3 rail")
         self.assertEqual([p["mpn"] for p in r.spec["parts"]], ["STM32G031K8T6"])

@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass, field
 
 from pcbai.kicadlib import find_symbol
+from pcbai.pcb import MAX_LAYERS, STACKUPS
 
 DEFAULT_USB_C = "USB4105-GF-A"      # GCT, footprint in KiCad's library
 DEFAULT_BUCK = "TPS62130"           # the buck with a recipe in design.py
@@ -93,6 +94,11 @@ def parse_request(text: str, name: str | None = None) -> Request:
     board["layers"] = int(m.group(1)) if m else 2
     if not m:
         req.notes.append("layers not given: 2")
+    elif board["layers"] not in STACKUPS:
+        n = board["layers"]
+        board["layers"] = min((k for k in STACKUPS if k >= n), default=MAX_LAYERS)
+        req.notes.append(f"{n} layers is not a supported stack-up (even counts 2-{MAX_LAYERS}): "
+                         f"using {board['layers']}")
     m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:[.,]\d+)?)\s*mm", low)
     if m:
         board["size_mm"] = [_num(m.group(1)), _num(m.group(2))]
@@ -101,8 +107,8 @@ def parse_request(text: str, name: str | None = None) -> Request:
         req.notes.append("board size not given: 50 x 40 mm (say e.g. '60x40 mm')")
     m = re.search(r"(\d(?:[.,]\d+)?)\s*mm\s*thick|thickness\s*(\d(?:[.,]\d+)?)", low)
     board["thickness_mm"] = _num(m.group(1) or m.group(2)) if m else 1.6
-    if board["layers"] == 4:
-        board["stackup"] = "SIG-GND-PWR-SIG"
+    if board["layers"] >= 4:
+        board["stackup"] = "-".join(STACKUPS[board["layers"]])
     m = re.search(r"(\d+)?\s*(?:x\s*)?(m2(?:\.5)?|m3|m4)?\s*(?:mounting )?holes?", low)
     if m and ("hole" in low):
         size = (m.group(2) or "m3").upper()
@@ -110,7 +116,7 @@ def parse_request(text: str, name: str | None = None) -> Request:
         board["mounting_holes"] = {"count": int(m.group(1) or 4), "diameter_mm": dia,
                                    "inset_mm": round(dia / 2 + 1.9, 1)}
     spec: dict = {"name": name or _slug(t), "description": t, "board": board}
-    spec["fab"] = "jlcpcb_4layer" if board["layers"] >= 4 else "jlcpcb_2layer"
+    spec["fab"] = {2: "jlcpcb_2layer", 4: "jlcpcb_4layer"}.get(board["layers"], "jlcpcb_multilayer")
     if "jlc" not in low:
         req.notes.append(f"design rules: {spec['fab']} (common low-cost fab limits)")
 

@@ -1123,6 +1123,15 @@ def do_import(plan: dict) -> None:
         gnd = board.FindNet(plan["planes"]["B.Cu"])
         if gnd is not None:     # top-side GND pour around the routed tracks
             add_zone(board, pcbnew.F_Cu, gnd, plan, priority=0)
+    # inner signal layers the router did not need: GND pour (more shielding, balanced copper)
+    gnd = board.FindNet(plan.get("gnd_net", "GND"))
+    used = {t.GetLayer() for t in board.GetTracks() if not isinstance(t, pcbnew.PCB_VIA)}
+    poured = []
+    for lname in plan.get("inner_signal_layers", []):
+        layer = board.GetLayerID(lname)
+        if gnd is not None and layer not in used:
+            add_zone(board, layer, gnd, plan, priority=0)
+            poured.append(lname)
     filler = pcbnew.ZONE_FILLER(board)
     filler.Fill(board.Zones())
     board.BuildConnectivity()
@@ -1136,7 +1145,7 @@ def do_import(plan: dict) -> None:
             per_net[t.GetNetname()] = per_net.get(t.GetNetname(), 0.0) + mm(t.GetLength())
     print(json.dumps({"tracks": len(tracks) - len(vias), "vias": len(vias), "length_mm": round(length, 1),
                       "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling,
-                      "widened_power": widened,
+                      "widened_power": widened, "gnd_poured": poured,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
 
 

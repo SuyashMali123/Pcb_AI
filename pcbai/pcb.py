@@ -31,11 +31,35 @@ TOOLS_DIRS = [Path(__file__).resolve().parents[1] / "tools", Path.home() / ".cac
 FABS = {
     "jlcpcb_4layer": {"min_track": 0.09, "min_clearance": 0.09, "min_via": 0.45, "min_drill": 0.2,
                       "track": 0.15, "clearance": 0.15, "via_diameter": 0.6, "via_drill": 0.3},
+    "jlcpcb_multilayer": {"min_track": 0.09, "min_clearance": 0.09, "min_via": 0.45, "min_drill": 0.2,
+                          "track": 0.15, "clearance": 0.15, "via_diameter": 0.6, "via_drill": 0.3},
     "jlcpcb_2layer": {"min_track": 0.127, "min_clearance": 0.127, "min_via": 0.5, "min_drill": 0.3,
                       "track": 0.25, "clearance": 0.2, "via_diameter": 0.7, "via_drill": 0.35},
     "default": {"min_track": 0.127, "min_clearance": 0.127, "min_via": 0.5, "min_drill": 0.3,
                 "track": 0.25, "clearance": 0.2, "via_diameter": 0.7, "via_drill": 0.35},
 }
+
+
+# Copper stack-ups, top to bottom: every signal layer sits next to a GND plane (return path),
+# the power plane is paired with a GND plane (plane capacitance), symmetric for a flat board.
+STACKUPS = {
+    2: ["SIG", "GND"],
+    4: ["SIG", "GND", "PWR", "SIG"],
+    6: ["SIG", "GND", "SIG", "PWR", "GND", "SIG"],
+    8: ["SIG", "GND", "SIG", "PWR", "GND", "SIG", "GND", "SIG"],
+    10: ["SIG", "GND", "SIG", "SIG", "PWR", "GND", "SIG", "SIG", "GND", "SIG"],
+}
+MAX_LAYERS = max(STACKUPS)
+
+
+def copper_layers(n: int) -> list[str]:
+    return ["F.Cu"] + [f"In{i}.Cu" for i in range(1, n - 1)] + ["B.Cu"]
+
+
+def check_layers(n: int) -> int:
+    if n not in STACKUPS:
+        raise PcbError(f"{n} copper layers: supported are {', '.join(map(str, sorted(STACKUPS)))}")
+    return n
 
 
 class PcbError(RuntimeError):
@@ -138,6 +162,18 @@ NO_NETWORK = ["-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=9", "-Dhttps.proxy
               "-Dhttps.proxyPort=9", "-Djava.net.useSystemProxies=false"]
 
 
+def set_routing_layers(dsn: Path, unused: list[str], drop_planes: bool = False) -> None:
+    """Make layers the router must leave alone 'power' layers in the DSN (Freerouting does not
+    route on those). With `drop_planes` the plane outlines are removed too: Freerouting 1.9 skips
+    plane nets' remaining short hops on boards with inner signal layers when it knows the planes."""
+    text = dsn.read_text(encoding="utf-8")
+    for lname in unused:
+        text = re.sub(r"(\(layer " + re.escape(lname) + r"\s*\(type )signal\)", r"\1power)", text)
+    if drop_planes:
+        text = re.sub(r"\s*\(plane [^\s()]+ \(polygon .*?\)\)", "", text, flags=re.S)
+    dsn.write_text(text, encoding="utf-8")
+
+
 def route(dsn: Path, ses: Path, passes: int = 40, timeout_s: int = 1800) -> str:
     """Freerouting 1.9, headless; analytics off and Java's network blocked (a dead proxy), so
     nothing about the design leaves the machine. It stops when done or after `passes`."""
@@ -183,7 +219,8 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
     board = spec.get("board", {})
     size = board.get("size_mm", [50, 40])
     layers = int(board.get("layers", 2))
-    fab = FABS.get(spec.get("fab", ""), FABS["default"] if layers == 2 else FABS["jlcpcb_4layer"])
+    check_layers(layers)
+    fab = FABS.get(spec.get("fab", ""), FABS["default"] if layers == 2 else FABS["jlcpcb_multilayer"])
     circ = d.circ
     parts = []
     for ref, p in circ.parts.items():
@@ -207,14 +244,15 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
     if "USB_D+" in circ.nets:
         classes["USB"] = {"track": 0.2, "diff_gap": 0.15, "clearance": fab["clearance"],
                           "nets": [kn["USB_D+"], kn["USB_D-"]]}
+    # planes from the stack-up: on 2 layers the bottom is poured with GND (reached by vias) and the
+    # top is poured after routing; on 4+ the inner GND/PWR layers are solid planes
     planes = {}
-    if layers == 2:     # bottom layer poured with GND, reached by vias; the top is poured after routing
-        planes["B.Cu"] = kn.get("GND", "GND")
-    if layers >= 4:
-        main_rail = next((r for r in rails if 3.0 <= d.rails[r] <= 3.6), rails[0] if rails else None)
-        planes["In1.Cu"] = kn.get("GND", "GND")
-        if main_rail:
-            planes["In2.Cu"] = kn.get(main_rail, main_rail)
+    main_rail = next((r for r in rails if 3.0 <= d.rails[r] <= 3.6), rails[0] if rails else None)
+    for lname, role in zip(copper_layers(layers), STACKUPS[layers]):
+        if role == "GND":
+            planes[lname] = kn.get("GND", "GND")
+        elif role == "PWR" and main_rail:
+            planes[lname] = kn.get(main_rail, main_rail)
     holes = board.get("mounting_holes", {}) or {}
     constraints = spec.get("constraints", {}) or {}
     hot = [r for r, p in circ.parts.items() if p.block.startswith(("buck_", "ldo_"))]
@@ -230,6 +268,7 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         "ses": str((out_dir / f"{name}.ses").resolve()),
         "fanout_file": str((out_dir / f"{name}.fanout.json").resolve()),
         "board": {"width": float(size[0]), "height": float(size[1]), "layers": layers,
+                  "stackup": STACKUPS[layers],
                   "thickness": float(board.get("thickness_mm", 1.6)),
                   "edge_clearance": float(constraints.get("keep_out_mm", 0.5)),
                   "hole_inset": float(holes.get("inset_mm", 3.5))},
@@ -237,6 +276,9 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         "parts": parts,
         "nets": nets,
         "planes": planes,
+        "inner_signal_layers": [l for l, r in zip(copper_layers(layers), STACKUPS[layers])
+                                if r == "SIG" and l not in ("F.Cu", "B.Cu")],
+        "gnd_net": kn.get("GND", "GND"),
         "critical_nets": sorted(kn[n] for n in circ.nets if n.startswith("SW_")),
         "edge_parts": list(constraints.get("connectors_on_edge", []) or []),
         "hot_parts": hot,
@@ -304,7 +346,7 @@ def fabrication_outputs(pcb: Path, sch: Path | None, layers: int = 2) -> list[Pa
     fab = pcb.parent / "fab"
     fab.mkdir(exist_ok=True)
     produced: list[Path] = []
-    copper = ["F.Cu"] + [f"In{i}.Cu" for i in range(1, layers - 1)] + ["B.Cu"]
+    copper = copper_layers(layers)
     fab_layers = copper + ["F.Paste", "B.Paste", "F.Silkscreen", "B.Silkscreen", "F.Mask", "B.Mask", "Edge.Cuts"]
     for old in fab.glob(f"{pcb.stem}-*.g*"):
         old.unlink()
@@ -355,14 +397,31 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
     for net, a, b in placed.get("route_pairs", []):
         keep.setdefault(net, set()).update({a, b})
     strip_plane_nets(Path(plan["dsn"]), set(plan["planes"].values()), keep)
-    log = route(Path(plan["dsn"]), Path(plan["ses"]), passes=passes)
-    (out_dir / f"{name}_freerouting.log").write_text(log, encoding="utf-8")
-    rep.routing.update(run_kicad_side("import", plan_file, out_dir, extra))
-
     pro = out_dir / f"{name}.kicad_pro"
     if not pro.exists():
         pro.write_text(json.dumps({"meta": {"filename": pro.name, "version": 1}}, indent=2) + "\n", encoding="utf-8")
-    data = run_drc(rep.pcb, parity=sch is not None)
+    # route on the outer layers first (inner signal layers then become GND pours); only if that
+    # leaves connections open, route again with the inner signal layers
+    inner = plan["inner_signal_layers"]
+    dsn, placed_pcb = Path(plan["dsn"]), out_dir / f"{name}.placed.kicad_pcb"
+    base_dsn = dsn.read_text(encoding="utf-8")
+    shutil.copyfile(rep.pcb, placed_pcb)
+    attempts = [inner, []] if inner else [[]]
+    for i, unused in enumerate(attempts):
+        dsn.write_text(base_dsn, encoding="utf-8")
+        set_routing_layers(dsn, unused, drop_planes=bool(inner) and not unused)
+        if i:
+            shutil.copyfile(placed_pcb, rep.pcb)
+        log = route(dsn, Path(plan["ses"]), passes=passes)
+        (out_dir / f"{name}_freerouting.log").write_text(log, encoding="utf-8")
+        rep.routing = {"fanout_vias": rep.routing.get("fanout_vias", 0)}
+        rep.routing.update(run_kicad_side("import", plan_file, out_dir, extra))
+        rep.routing["routing_layers"] = [l for l in copper_layers(plan["board"]["layers"])
+                                         if l not in unused and l not in plan["planes"] or l in ("F.Cu", "B.Cu")]
+        data = run_drc(rep.pcb, parity=sch is not None)
+        if i + 1 == len(attempts) or not summarize_drc(data)["unconnected"]["errors"]:
+            break
+    placed_pcb.unlink(missing_ok=True)
     rep.drc = summarize_drc(data)
     for key, s in rep.drc.items():
         if s["errors"]:

@@ -24,7 +24,7 @@ generator, CadQuery and `kicad-cli` turn into geometry and check.
 | 1g | One command: datasheet PDF -> footprint + symbol + STEP, user confirms the numbers | **working** (rule-based extraction; accuracy below) |
 | 2a | Spec (YAML) -> schematic: KiCad parts, support circuits with computed values, MCU pins from the symbol's alternate functions; checked with ERC + netlist | **working** (example board: 31 parts, ERC 0 errors / 0 warnings, KiCad netlist = intended netlist) |
 | 2b | Free-text request -> spec: part numbers looked up in KiCad's libraries, roles from the library, board/rails/interfaces from the wording, every default announced; baseline for a later model B | **working** (rule-based; the example wording reproduces the example spec; a 2-layer logger request goes through to a clean board) |
-| 3 | Spec -> placed, routed board: rule-based placement, plane fan-out, Freerouting, KiCad DRC + schematic parity, fab outputs | **working** (example: 4 layers, 50 x 40 mm, DRC 0 errors, 0 unconnected, parity 0) |
+| 3 | Spec -> placed, routed board: rule-based placement, plane fan-out, Freerouting, KiCad DRC + schematic parity, fab outputs | **working** (2, 4, 6, 8, 10 layers; example 50 x 40 mm and two free-text requests: DRC 0 errors, 0 unconnected, parity 0) |
 
 ## Minimum configuration
 
@@ -204,11 +204,10 @@ outputs: 20 files in build/designs/usb_sensor_node (fab/ holds gerbers, drill, B
 
 The schematic is made and checked first (as above); then, in KiCad's own Python (`pcbnew`):
 
-- **board**: outline from `size_mm`, stack-up from `layers`, design rules and net classes from
-  `fab:` (JLCPCB 2/4-layer or generic); a Power class for rails, switch nodes and GND, its width
-  from the largest rail current (IPC-2221, outer layer, 1 oz, 10 °C rise: 0.35 mm at 1 A), a USB
-  class for the data pair; on 4 layers In1 = GND plane, In2 = main rail plane; on 2 layers the
-  bottom is a GND plane and the top gets a GND pour after routing;
+- **board**: outline from `size_mm`, stack-up from `layers` (table below), design rules and net
+  classes from `fab:` (JLCPCB 2-layer, 4-layer, 6+ layer or generic); a Power class for rails,
+  switch nodes and GND, its width from the largest rail current (IPC-2221, outer layer, 1 oz,
+  10 °C rise: 0.35 mm at 1 A), a USB class for the data pair;
 - **placement**: mounting holes in the corners, `connectors_on_edge` flush with the edge (rotated
   by the footprint's "PCB Edge" marker), then one cluster per block: the part with most pins in
   the middle, its passives at the pins they connect to (decoupling caps between the supply pin and
@@ -218,14 +217,31 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
 - **plane fan-out**: every SMD pad on a plane net gets a short track and via; pads inside a
   footprint keep-out (e.g. the SHT4x) first get an escape stub; where no via fits, a short hop to
   the nearest same-net pad or via;
-- **routing**: Freerouting 1.9 on the rest (the plane nets are taken out of its net list),
-  then the session is imported, the fan-out re-applied, planes filled, reference designators
-  placed where they do not touch pads, silkscreen or holes;
+- **routing**: Freerouting 1.9 on the rest (the plane nets are taken out of its net list), on
+  the outer layers first; inner signal layers are used only if that leaves connections open, and
+  the ones it does not need become GND pours. Then the session is imported, the fan-out
+  re-applied, planes filled, reference designators placed where they do not touch pads,
+  silkscreen or holes;
 - **checks**: `kicad-cli pcb drc` with schematic parity. Violations between two pads of the same
   library footprint (the manufacturer's land pattern, like the USB4105's shell pads next to its
   locating holes) are reported separately as warnings, anything else counts;
 - **outputs**: gerbers for the board's layers, drill + map, pick-and-place CSV, BOM (grouped by
   value/footprint/MPN), STEP of the assembled board, top/bottom renders, schematic PDF.
+
+| layers | stack-up, top to bottom | planes |
+|---|---|---|
+| 2 | SIG / GND | bottom GND plane (vias), top GND pour after routing |
+| 4 | SIG / GND / PWR / SIG | In1 GND, In2 main rail |
+| 6 | SIG / GND / SIG / PWR / GND / SIG | In1, In4 GND; In3 main rail |
+| 8 | SIG / GND / SIG / PWR / GND / SIG / GND / SIG | In1, In4, In6 GND; In3 main rail |
+| 10 | SIG / GND / SIG / SIG / PWR / GND / SIG / SIG / GND / SIG | In1, In5, In8 GND; In4 main rail |
+
+Every signal layer sits next to a plane (a return path under each track), the power plane next to
+a GND plane, and the stack is symmetric so the board stays flat. Through vias only (no blind or
+buried vias, which cost much more at low-cost fabs). A request for an odd or larger count is
+rounded to the next supported one, with a note. The example design comes out clean on all five
+(on 6-10 layers it needs no inner signal layer, so those become GND pours); more layers pay off
+on dense boards (BGA, DDR, many fine-pitch parts), which the rules here do not yet target.
 
 Freerouting runs locally with its analytics switched off (`-da`) and Java's network blocked, so the
 design does not leave the machine. `--passes N` sets its pass limit, `--no-outputs` stops after DRC.

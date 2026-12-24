@@ -5,7 +5,7 @@ description: >
   I2C temperature/humidity sensor and SWD debug header.
 
 board:
-  layers: 4                  # 2, 4, 6 ...
+  layers: 4                  # 2, 4, 6, 8 or 10
   size_mm: [50, 40]
   thickness_mm: 1.6
   stackup: SIG-GND-PWR-SIG
