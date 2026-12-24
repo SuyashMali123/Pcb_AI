@@ -77,6 +77,7 @@ class PcbReport:
     warnings: list[str] = field(default_factory=list)
     thermal: list = field(default_factory=list)
     plan: dict = field(default_factory=dict)
+    sim: dict = field(default_factory=dict)
 
 
 # ----------------------------------------------------------------------------- tools
@@ -438,6 +439,41 @@ def supply_pins(circ) -> dict[str, list[str]]:
     return out
 
 
+def simulate_board(d: Design, rep: "PcbReport", png: Path, ambient: float) -> None:
+    """Heat spreading over the routed board and the bucks' hot-loop emission estimate."""
+    from pcbai.design import BUCKS
+    from pcbai.simulate import emc_estimate, thermal_map
+    from pcbai.thermal import LOAD_CURRENT
+    sim = rep.routing.get("sim") or {}
+    if not sim:
+        return
+    sources = {h.ref: h.loss_w for h in rep.thermal}
+    rails = {r["name"]: float(r.get("voltage", 3.3)) for r in d.spec.get("power", {}).get("rails", []) or []}
+    for e in d.spec.get("parts", []) or []:
+        role = e.get("role", "")
+        amps = next((a for pat, a in LOAD_CURRENT if re.search(pat, role, re.I)), None)
+        if amps and e.get("ref") not in sources:
+            sources[e["ref"]] = amps * rails.get(e.get("supply", ""), 3.3)
+    rep.sim["thermal"] = thermal_map(rep.plan, sim, sources, ambient, png)
+    t = rep.sim["thermal"]
+    if t.get("verdict") in ("warning", "error"):
+        (rep.problems if t["verdict"] == "error" else rep.warnings).append(
+            f"thermal map: board reaches {t['max_c']} C at {t['hotspot']} ({ambient:g} C ambient, still air)")
+    loops = []
+    for h in rep.thermal:
+        if h.kind != "buck":
+            continue
+        fam = next((v for k, v in BUCKS.items() if h.value.upper().startswith(k)), {})
+        m = re.search(r"(\d+(?:\.\d+)?)\s*MHz", " ".join(fam.get("notes", [])))
+        loops.append({"ic": h.ref, "fsw": float(m.group(1)) * 1e6 if m else 1e6, "i_out": h.current_a,
+                      "duty": min(0.95, h.vout / h.vin) if h.vin else 0.5})
+    rep.sim["emc"] = emc_estimate(rep.plan, sim, loops)
+    for e in rep.sim["emc"]:
+        if e["verdict"] != "ok":
+            rep.warnings.append(f"EMC estimate: {e['ic']} hot loop {e['area_mm2']} mm^2 gives {e['field_dbuv']} dBuV/m "
+                                f"at {e['f_mhz']} MHz ({e['margin_db']} dB to CISPR 32 class B); shorten the loop")
+
+
 def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | None = None,
               sch: Path | None = None) -> dict:
     spec = d.spec
@@ -541,6 +577,17 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
                        for e in d.spec.get("parts", []) or [] if e.get("ref") in circ.parts
                        and circ.parts[e["ref"]].block.startswith(("buck_", "ldo_"))},
         "supply_pins": supply_pins(circ),
+        # switching regulators' hot loops (input capacitors to the IC's input and ground pins),
+        # measured on the board for the emission estimate; height of the loop over its return plane
+        "hot_loops": [{"ic": r, "net": kn.get(vin, vin),
+                       "caps": sorted(c for c, q in circ.parts.items() if q.block == circ.parts[r].block
+                                      and c.startswith("C") and {vin, "GND"} <= {n for n, pins in circ.nets.items()
+                                                                                for ref, _ in pins if ref == c})}
+                      for r in hot if circ.parts[r].block.startswith("buck_")
+                      for vin in [next((e.get("input", "VBUS") for e in d.spec.get("parts", []) or []
+                                        if e.get("ref") == r), "VBUS")]],
+        "return_height_mm": next((g[1] for ln, g in layer_heights(layers, board).items()
+                                  if ln == "F.Cu" and g[0] == "microstrip"), 1.5) if layers > 2 else 1.5,
         "esd_parts": sorted(r for r, p in circ.parts.items() if ESD_VALUE.search(p.value)),
         "thermal_sensitive": sensitive,
         "libraries": {k: str(v.resolve()) for k, v in (libraries or {}).items()},
@@ -720,6 +767,7 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
             break
     placed_pcb.unlink(missing_ok=True)
     rep.drc = summarize_drc(data)
+    simulate_board(d, rep, out_dir / f"{name}_thermal.png", ambient)
     for key, s in rep.drc.items():
         if s["errors"]:
             rep.problems.append(f"DRC {key}: {s['errors']} errors ({', '.join(t for t in s['types'] if t.startswith('error'))})")

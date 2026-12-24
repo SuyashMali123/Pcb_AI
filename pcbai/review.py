@@ -80,6 +80,20 @@ def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list
         out.append((f"Thermal {h.ref} {h.value}", res,
                     f"{h.loss_w:.2f} W, Tj ~{h.tj_c:.0f} C (theta_JA ~{h.theta_ja:.0f} C/W"
                     + (", current estimated" if h.current_estimated else "") + ")"))
+    t = (getattr(rep, "sim", {}) or {}).get("thermal") or {}
+    if t:
+        res = {"ok": PASS, "warning": WARN, "error": FAIL}[t["verdict"]]
+        top = sorted(t["parts"].items(), key=lambda kv: -kv[1]["board_c"])[:3]
+        out.append(("Thermal map: heat spreading through the copper", res,
+                    f"board max {t['max_c']} C at {t['hotspot']} mm ({t['total_w']} W, {t['ambient_c']:g} C "
+                    "ambient, still air); under " + ", ".join(f"{k} {v['board_c']} C" for k, v in top)
+                    + "; junction = board + P x theta_JB" + (f"; map: {Path(t['png']).name}" if t.get("png") else "")))
+    for e in (getattr(rep, "sim", {}) or {}).get("emc", []):
+        res = {"ok": PASS, "warning": WARN, "error": FAIL}[e["verdict"]]
+        out.append((f"EMC estimate: {e['ic']} switching loop vs CISPR 32 class B (3 m)", res,
+                    f"loop {e['loop_mm']} mm, {e['area_mm2']} mm^2 over its return plane, {e['fsw_mhz']} MHz, "
+                    f"{e['i_a']} A: worst {e['field_dbuv']} dBuV/m at {e['f_mhz']} MHz, {e['margin_db']} dB margin "
+                    "(differential mode only; cables usually dominate: do a pre-compliance scan)"))
     if r.get("thermal_pads"):
         added = r.get("thermal_vias", 0)
         out.append(("Exposed pads: solid connection + thermal vias", PASS,

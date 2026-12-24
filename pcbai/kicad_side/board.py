@@ -1614,6 +1614,56 @@ def tidy_silk(board, plan: dict) -> None:
     return hidden
 
 
+def sim_inputs(board, plan: dict) -> dict:
+    """What the host-side simulation needs from the finished board: part centres, how much of
+    each copper layer is copper, and the length of each buck's hot loop."""
+    x0, y0 = 100.0, 100.0
+    w, h = float(plan["board"]["width"]), float(plan["board"]["height"])
+    parts = {}
+    for fp in board.GetFootprints():
+        cy = fp.GetCourtyard(pcbnew.F_CrtYd)
+        bb = cy.BBox() if cy.OutlineCount() else fp.GetBoundingBox(False)
+        parts[fp.GetReference()] = [round(mm(bb.GetCenter().x) - x0, 2), round(mm(bb.GetCenter().y) - y0, 2)]
+    cover = {}
+    n = int(plan["board"]["layers"])
+    names = ["F.Cu"] + [f"In{i}.Cu" for i in range(1, n - 1)] + ["B.Cu"]
+    for nm in names:
+        lid = board.GetLayerID(nm)
+        area = 0.0
+        for z in board.Zones():
+            if not z.GetIsRuleArea() and z.IsOnLayer(lid):
+                try:
+                    area += z.GetFilledPolysList(lid).Area() / 1e12
+                except Exception:
+                    pass
+        area += sum(mm(t.GetLength()) * mm(t.GetWidth()) for t in board.GetTracks()
+                    if not isinstance(t, pcbnew.PCB_VIA) and t.GetLayer() == lid)
+        cover[nm] = round(min(1.0, area / (w * h)), 3)
+
+    def pads_on(ref, net):
+        fp = board.FindFootprintByReference(ref)
+        if fp is None:
+            return []
+        return [(mm(p.GetPosition().x), mm(p.GetPosition().y)) for p in fp.Pads()
+                if p.GetNetname().lstrip("/") == net.lstrip("/")]
+    loops = []
+    gnd = plan.get("gnd_net", "GND")
+    for lp in plan.get("hot_loops", []):
+        best = None
+        for ic_v in pads_on(lp["ic"], lp["net"]):
+            for ic_g in pads_on(lp["ic"], gnd):
+                for cap in lp["caps"]:
+                    for cv in pads_on(cap, lp["net"]):
+                        for cg in pads_on(cap, gnd):
+                            L = math.hypot(cv[0] - ic_v[0], cv[1] - ic_v[1]) + math.hypot(cg[0] - ic_g[0], cg[1] - ic_g[1]) \
+                                + math.hypot(cv[0] - cg[0], cv[1] - cg[1])
+                            if best is None or L < best:
+                                best = L
+        if best is not None:
+            loops.append({"ic": lp["ic"], "length_mm": round(best, 2)})
+    return {"parts": parts, "cover": cover, "loops": loops}
+
+
 def do_import(plan: dict) -> None:
     board = pcbnew.LoadBoard(plan["pcb"])
     if plan.get("ses") and os.path.exists(plan["ses"]):
@@ -1673,6 +1723,7 @@ def do_import(plan: dict) -> None:
     board.BuildConnectivity()
     rpath = emi.return_path(board, plan)
     layout = layout_check.check(board, plan)
+    sim = sim_inputs(board, plan)
     pcbnew.SaveBoard(plan["pcb"], board)
     tracks = [t for t in board.GetTracks()]
     vias = [t for t in tracks if isinstance(t, pcbnew.PCB_VIA)]
@@ -1685,6 +1736,7 @@ def do_import(plan: dict) -> None:
                       "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling, "t_junctions_split": t_split,
                       "widened_power": widened, "gnd_poured": poured, "stitch_vias": stitched,
                       "pour_keepback": keepback, "return_path": rpath, "layout": layout, "repaired": repaired,
+                      "sim": sim,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
 
 

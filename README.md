@@ -299,6 +299,18 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   vias; if the two lines' order differs between the ends, one line stays below up to its pin and
   the other comes up through a via and crosses over it on the top layer. Length matching is
   still done on the top layer only;
+- **thermal map**: after routing, a steady-state heat-spreading simulation of the board (0.5 mm
+  finite differences; in-plane conduction through each copper layer weighted by how much of it
+  is copper, plus the FR4; convection and radiation from both faces, still air). Sources are the
+  regulators' losses and the other parts' power. The review gives the hottest point, the board
+  temperature under each part (junction = board + P x theta_JB from the datasheet) and a
+  `<name>_thermal.png` map; above 85 C is a warning, above 105 C an error;
+- **EMC estimate**: each buck's hot loop (input capacitor -> IC input -> ground -> capacitor) is
+  measured on the placed board; its area over the return plane and the switched current's
+  trapezoidal spectrum (switching frequency, duty, 5 ns edges) give the radiated field at 3 m
+  (Ott's small-loop formula), checked against CISPR 32 class B up to 1 GHz, with the margin
+  (under 6 dB is a warning). Differential mode only: cable common-mode emission, usually what
+  fails a test, cannot be predicted from the layout, so a pre-compliance scan is still needed;
 - **assembly and test**: a 1.5 mm test pad on every supply rail and ground, labelled on the
   silkscreen with its net (bring-up, production test), and three fiducials near three corners
   (not symmetric) whenever a fine-pitch part (QFN, QFP, 0.5 mm pitch) is on the board, for the
@@ -347,9 +359,9 @@ on dense boards (BGA, DDR, many fine-pitch parts), which the rules here do not y
 Freerouting runs locally with its analytics switched off (`-da`) and Java's network blocked, so the
 design does not leave the machine. `--passes N` sets its pass limit, `--no-outputs` stops after DRC.
 
-What it does not do yet: thermal simulation (the temperatures are estimates; use the datasheet's
-theta_JA where it matters), EMC simulation or pre-compliance (stitching and return paths are
-rules of thumb, not a radiated-emission prediction), length matching of a pair's run on an inner
+What it does not do yet: a full 3D thermal or field solver (the thermal map is a 2D board model
+in still air; the EMC figure covers the switching loops' differential mode only, not cables,
+clocks or common mode), length matching of a pair's run on an inner
 or bottom layer, coupled routing where a pair's pins are too crowded on every layer (it then goes
 to the autorouter with a warning, as Ethernet RX on a W5500 packed next to its jack can),
 Ethernet PHYs other than the W5500, blind/buried vias, or any placement judgement the
