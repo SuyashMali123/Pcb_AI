@@ -46,6 +46,27 @@ def _snap(x: float, y: float) -> tuple[float, float]:
     return ((1.0 if x > 0 else -1.0), 0.0) if abs(x) >= abs(y) else (0.0, (1.0 if y > 0 else -1.0))
 
 
+XOVER_ROOM = 1.2         # mm the coupled run stops short of a via crossover
+
+
+def _cut(path, L: float, at: int):
+    """The polyline with length L taken off its start (at=0) or end (at=-1); None if too short."""
+    pts = list(path) if at == -1 else list(reversed(path))
+    if _length(pts) < L + 1.0:
+        return None
+    left = L
+    while len(pts) > 1:
+        a, b = pts[-2], pts[-1]
+        seg = math.hypot(b[0] - a[0], b[1] - a[1])
+        if seg > left + 1e-9:
+            t = (seg - left) / seg
+            pts[-1] = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            break
+        left -= seg
+        pts.pop()
+    return pts if at == -1 else list(reversed(pts))
+
+
 def _length(pts) -> float:
     return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
 
@@ -117,6 +138,25 @@ def _box_point_dist(b, px, py) -> float:
     return math.hypot(dx, dy)
 
 
+def _seg_seg_dist(ax, ay, bx, by, cx, cy, dx, dy) -> float:
+    """Distance between segments AB and CD (0 if they cross)."""
+    def orient(px, py, qx, qy, rx, ry):
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+    o1, o2 = orient(ax, ay, bx, by, cx, cy), orient(ax, ay, bx, by, dx, dy)
+    o3, o4 = orient(cx, cy, dx, dy, ax, ay), orient(cx, cy, dx, dy, bx, by)
+    if o1 * o2 < 0 and o3 * o4 < 0:
+        return 0.0
+    return min(_seg_point_dist(ax, ay, bx, by, cx, cy), _seg_point_dist(ax, ay, bx, by, dx, dy),
+               _seg_point_dist(cx, cy, dx, dy, ax, ay), _seg_point_dist(cx, cy, dx, dy, bx, by))
+
+
+def _box_seg_dist(b, ax, ay, bx, by) -> float:
+    if _seg_point_dist(ax, ay, bx, by, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2) == 0:
+        return 0.0
+    n = max(2, int(math.hypot(bx - ax, by - ay) / 0.05))
+    return min(_box_point_dist(b, ax + (bx - ax) * i / n, ay + (by - ay) * i / n) for i in range(n + 1))
+
+
 def _offset(pts, off: float):
     """Polyline offset by `off` along the normal (-dy, dx) of each piece (mitred corners)."""
     out = []
@@ -143,7 +183,7 @@ GAIN = 2 * (math.sqrt(2) - 1)           # length added per mm of 45-degree bump 
 
 
 def _bump_dims(w: float, clr: float):
-    return max(2 * w, 0.3), w + clr + 0.1, 0.4          # flat top, space between bumps, end margin
+    return max(w + 0.1, 0.3), w + clr + 0.1, max(w, 0.25)    # flat top, space between bumps, end margin
 
 
 def _bump_capacity(L: float, amp: float, w: float, clr: float) -> float:
@@ -197,7 +237,7 @@ class PairRouter:
     def path_len(self, net) -> float:
         """Length of the net's signal path (breakout stubs of the connector left out)."""
         return sum(math.hypot(it[4][0] - it[3][0], it[4][1] - it[3][1]) for it in self.added
-                   if it[0] == "t" and it[2] == net and id(it[1]) not in self.stub_ids)
+                   if it[0] in ("t", "b") and it[2] == net and id(it[1]) not in self.stub_ids)
 
     def via(self, net, pad_key, a, b, tw, vd, vdr):
         t = self.c.add_track(net, a[0], a[1], b[0], b[1], tw)
@@ -215,10 +255,117 @@ class PairRouter:
         self.c.pre_done.add(pad_key)
         self.added.append(("v", v, net, b, pad_key))
 
+    def free_via(self, net, xy, vd, vdr):
+        """A via on its own (crossover): saved with the fan-out so it survives the autorouter."""
+        v = pcbnew.PCB_VIA(self.c.board)
+        v.SetPosition(pcbnew.VECTOR2I(MM(xy[0]), MM(xy[1])))
+        v.SetWidth(MM(vd))
+        v.SetDrill(MM(vdr))
+        v.SetNet(self.c.nets[net])
+        v.SetLocked(True)
+        self.c.board.Add(v)
+        self.c.vias.append((xy[0], xy[1], vd / 2, net))
+        key = f"xover-{net}-{xy[0]:.3f}-{xy[1]:.3f}"
+        self.c.made.append({"net": net, "a": list(xy), "b": list(xy), "w": 0, "via": [vd, vdr], "alone": True,
+                            "pad": key})
+        self.added.append(("v", v, net, xy, key))
+
+    def bottom_track(self, net, a, b, w):
+        """A B.Cu segment (crossover): other vias keep clear of it (sampled into the via list)."""
+        t = pcbnew.PCB_TRACK(self.c.board)
+        t.SetStart(pcbnew.VECTOR2I(MM(a[0]), MM(a[1])))
+        t.SetEnd(pcbnew.VECTOR2I(MM(b[0]), MM(b[1])))
+        t.SetWidth(MM(w))
+        t.SetLayer(pcbnew.B_Cu)
+        t.SetNet(self.c.nets[net])
+        t.SetLocked(True)
+        self.c.board.Add(t)
+        n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / 0.1))
+        samples = [(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n, w / 2, net) for i in range(n + 1)]
+        self.c.vias.extend(samples)
+        self.c.bsegs.append((a[0], a[1], b[0], b[1], w / 2, net))
+        entry = {"net": net, "a": list(a), "b": list(b), "w": w, "layer": "B.Cu"}
+        self.c.joins.append(entry)
+        self.added.append(("b", t, net, a, b, w, samples, entry))
+
+    def bottom_clear(self, net, pts, w) -> bool:
+        c = self.c
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            for q in ((ax, ay), (bx, by)):
+                if not (c.bx0 + w / 2 <= q[0] <= c.bx1 - w / 2 and c.by0 + w / 2 <= q[1] <= c.by1 - w / 2):
+                    return False
+            for vx, vy, vr, n_ in c.vias:
+                if n_ != net and _seg_point_dist(ax, ay, bx, by, vx, vy) < vr + w / 2 + c.clr:
+                    return False
+            for pd, _fp, pb in c.pads:
+                if pd.GetNetname() != net and pd.IsOnLayer(pcbnew.B_Cu) and _box_seg_dist(pb, ax, ay, bx, by) < w / 2 + c.clr:
+                    return False
+            for a_, b_, cc, d_, hw, n_ in c.bsegs:
+                if n_ != net and _seg_seg_dist(ax, ay, bx, by, a_, b_, cc, d_) < hw + w / 2 + c.clr:
+                    return False
+        return True
+
+    def crossover(self, X, end, pin_pad, pin, out_dir, back, away, w) -> bool:
+        """Line X ends at `end`, but its pin is on the far side of the partner line: via beside
+        the line, B.Cu under the partner, via beside the pin, short stub to the pin."""
+        rules = self.c.rules
+        vd, vdr = max(rules["min_via"], 0.45), max(rules["min_drill"], 0.2)
+        r = vd / 2
+        pb = next(b for pd, _f, b in self.c.pads if self.key(pd) == self.key(pin_pad))
+        half = (pb[2] - pb[0]) / 2 if out_dir[0] else (pb[3] - pb[1]) / 2
+        lat = (-out_dir[1], out_dir[0])
+        va = []
+        for k in (0.35, 0.5, 0.7, 0.9):
+            for m in (0.0, 0.3, 0.6, 1.0):
+                x, y = end[0] + away[0] * k + back[0] * m, end[1] + away[1] * k + back[1] * m
+                if self.via_ok(x, y, r, X, None, w, end[0], end[1]):
+                    va.append((x, y))
+        tht = pin_pad.IsOnLayer(pcbnew.B_Cu)      # a through-hole pin is on B.Cu already
+        vb = [tuple(pin)] if tht else []
+        for extra in (() if tht else (0.05, 0.2, 0.4, 0.7)):
+            for l in (0.0, 0.3, -0.3, 0.6, -0.6):
+                d = half + self.c.clr + r + extra
+                x, y = pin[0] + out_dir[0] * d + lat[0] * l, pin[1] + out_dir[1] * d + lat[1] * l
+                if self.via_ok(x, y, r, X, self.key(pin_pad), w, pin[0], pin[1]):
+                    vb.append((x, y))
+        best = None
+        for a in va:
+            for b in vb:
+                if not tht and math.hypot(b[0] - a[0], b[1] - a[1]) < vd + self.c.clr:
+                    continue
+                for pts in ([a, b], [a, (a[0], b[1]), b], [a, (b[0], a[1]), b]):
+                    L = _length(pts)
+                    if (best is None or L < best[0]) and self.bottom_clear(X, pts, w):
+                        best = (L, a, b, pts)
+        self.xdebug.append({"net": X, "end": [round(end[0], 2), round(end[1], 2)], "pin": [round(pin[0], 2), round(pin[1], 2)],
+                            "va": len(va), "vb": len(vb), "path": best is not None})
+        if best is None:
+            return False
+        _L, a, b, pts = best
+        self.track(X, [end, a], w)
+        self.free_via(X, a, vd, vdr)
+        for q, r2 in zip(pts, pts[1:]):
+            self.bottom_track(X, q, r2, w)
+        if not tht:
+            self.free_via(X, b, vd, vdr)
+            self.track(X, [b, pin], w)
+        return True
+
     def remove(self, item) -> None:
         kind, obj = item[0], item[1]
         self.c.board.Remove(obj)
         self.c.keep.append(obj)
+        if kind == "b":
+            _k, _o, net, a, b, w, samples, entry = item
+            for smp in samples:
+                if smp in self.c.vias:
+                    self.c.vias.remove(smp)
+            key = (a[0], a[1], b[0], b[1], w / 2, net)
+            if key in self.c.bsegs:
+                self.c.bsegs.remove(key)
+            if entry in self.c.joins:
+                self.c.joins.remove(entry)
+            return
         if kind == "t":
             _k, _o, net, a, b, w = item
             for lst, key in ((self.c.segs, (a[0], a[1], b[0], b[1], w / 2)),
@@ -613,40 +760,93 @@ class PairRouter:
         # which side of the pair D+ is on: from the D- -> D+ vector across the pins
         v1 = (T1["P"][0] - T1["N"][0], T1["P"][1] - T1["N"][1])
         v2 = (T2["P"][0] - T2["N"][0], T2["P"][1] - T2["N"][1])
-        side = 1.0 if v1[0] * -dy + v1[1] * dx >= 0 else -1.0
         ex, ey = _unit(path[-1][0] - path[-2][0], path[-1][1] - path[-2][1])
-        side_end = 1.0 if v2[0] * -ey + v2[1] * ex >= 0 else -1.0
-        if side != side_end:
-            return f"D+/D- swap sides between {T1['ref']} and {T2['ref']} (needs a via pair)"
+
+        def which(v, heading, fallback):
+            # the pins' order across the direction the pair leaves in; a turn never swaps it, so
+            # the terminal's exit direction decides (the first path step can run along the pins)
+            c = v[0] * -heading[1] + v[1] * heading[0]
+            if abs(c) < 1e-6 * max(1e-9, math.hypot(*v)):
+                c = v[0] * -fallback[1] + v[1] * fallback[0]
+            return 1.0 if c >= 0 else -1.0
+        side = which(v1, T1["dir"], (dx, dy))
+        side_end = which(v2, (-T2["dir"][0], -T2["dir"][1]), (ex, ey))
+        swap = side != side_end          # the pins' order differs: one line crosses over on B.Cu
         off = (g + w) / 2
-        lines = {P: _clean(_offset(path, side * off)), N: _clean(_offset(path, -side * off))}
-        if len(lines[P]) != len(lines[N]):
-            path = _clean(path)
-            lines = {P: _clean(_offset(path, side * off)), N: _clean(_offset(path, -side * off))}
-            if len(lines[P]) != len(lines[N]):
-                r3 = lambda q: [round(q[0], 3), round(q[1], 3)]
-                self.debug = {"path": [r3(q) for q in path], "P": [r3(q) for q in lines[P]],
-                              "N": [r3(q) for q in lines[N]], "T1": [r3(T1["P"]), r3(T1["N"]), T1["dir"]],
-                              "T2": [r3(T2["P"]), r3(T2["N"]), T2["dir"]], "bend": bend}
-                return f"pair corners too tight between {T1['ref']} and {T2['ref']}"
-        for net, pts in lines.items():
-            if not self.c.path_clear(net, pts, [w] * (len(pts) - 1)):
-                return f"pair tracks too close to other copper between {T1['ref']} and {T2['ref']}"
-        for net, pts in lines.items():
-            self.track(net, pts, w)
-        self.coupled.append(lines)
-        r3 = lambda q: [round(q[0], 3), round(q[1], 3)]
-        self.debug = {"T1": [r3(T1["P"]), r3(T1["N"]), T1["dir"]], "T2": [r3(T2["P"]), r3(T2["N"]), T2["dir"]],
-                      "path": [r3(q) for q in path], "P0": r3(lines[P][0]), "N0": r3(lines[N][0]), "bw": bw}
         key = {P: "P", N: "N"}
         dirs_in = (-dx, -dy)
         dirs_out = (ex, ey)
-        for net, pts in lines.items():
-            if not self.hop(net, T1[key[net]], pts[0], bw, T1["dir"], dirs_in):
-                return f"no fan-out from {T1['ref']} to the pair"
-            if not self.hop(net, pts[-1], T2[key[net]], bw, dirs_out, None):
-                return f"no fan-in from the pair to {T2['ref']}"
-        return None
+        r3 = lambda q: [round(q[0], 3), round(q[1], 3)]
+        # normal: D+ on the side the first part has it. A swap is made at one end with a via
+        # crossover, the lines on the other end's order there, and the coupled run stopped short
+        # of the crossover end for room (a through-hole pin there needs a single via)
+        attempts = [(None, side)] if not swap else [(-1, side), (0, side_end)]
+        err = None
+        for at, sd in attempts:
+            pth = path if at is None else _cut(path, XOVER_ROOM, at)
+            if pth is None:
+                continue
+            lines = {P: _clean(_offset(pth, sd * off)), N: _clean(_offset(pth, -sd * off))}
+            if len(lines[P]) != len(lines[N]):
+                pth = _clean(pth)
+                lines = {P: _clean(_offset(pth, sd * off)), N: _clean(_offset(pth, -sd * off))}
+                if len(lines[P]) != len(lines[N]):
+                    self.debug = {"path": [r3(q) for q in pth], "P": [r3(q) for q in lines[P]],
+                                  "N": [r3(q) for q in lines[N]], "T1": [r3(T1["P"]), r3(T1["N"]), T1["dir"]],
+                                  "T2": [r3(T2["P"]), r3(T2["N"]), T2["dir"]], "bend": bend}
+                    err = err or f"pair corners too tight between {T1['ref']} and {T2['ref']}"
+                    continue
+            if not all(self.c.path_clear(net, pts, [w] * (len(pts) - 1)) for net, pts in lines.items()):
+                err = err or f"pair tracks too close to other copper between {T1['ref']} and {T2['ref']}"
+                continue
+            mark = len(self.added)
+            for net, pts in lines.items():
+                self.track(net, pts, w)
+            self.debug = {"T1": [r3(T1["P"]), r3(T1["N"]), T1["dir"]], "T2": [r3(T2["P"]), r3(T2["N"]), T2["dir"]],
+                          "path": [r3(q) for q in pth], "bw": bw}
+
+            def hops(T, i, d_pin, d_line, nets_):
+                for net in nets_:
+                    a_, b_ = (T[key[net]], lines[net][0]) if i == 0 else (lines[net][-1], T[key[net]])
+                    da, db = (d_pin, d_line) if i == 0 else (d_line, None)
+                    if not self.hop(net, a_, b_, bw, da, db):
+                        return False
+                return True
+            if at is None:
+                if not hops(T1, 0, T1["dir"], dirs_in, (P, N)):
+                    return f"no fan-out from {T1['ref']} to the pair"
+                if not hops(T2, -1, None, dirs_out, (P, N)):
+                    return f"no fan-in from the pair to {T2['ref']}"
+                self.coupled.append(lines)
+                return None
+            T, Tn = (T2, T1) if at == -1 else (T1, T2)
+            pin_pads = dict(zip((P, N), T["pads"]))
+            along = (-ex, -ey) if at == -1 else (dx, dy)        # from the line end back along it
+            done = False
+            if hops(Tn, -1 - at, Tn["dir"] if at == -1 else None, dirs_in if at == -1 else dirs_out, (P, N)):
+                inner = len(self.added)
+                for X, Y in ((P, N), (N, P)):
+                    ex_, ey_ = lines[X][at]
+                    away = _unit(ex_ - lines[Y][at][0], ey_ - lines[Y][at][1])
+                    if self.crossover(X, lines[X][at], pin_pads[X], T[key[X]], T["dir"], along, away, bw) and \
+                            hops(T, at, T["dir"], dirs_in if at == 0 else dirs_out, (Y,)):
+                        done = True
+                        break
+                    self.xdebug.append({"at": at, "x": X, "partner_hop": False})
+                    while len(self.added) > inner:
+                        self.remove(self.added.pop())
+            else:
+                self.xdebug.append({"at": at, "other_end_hops": False})
+            if done:
+                self.coupled.append(lines)
+                self.crossovers += 1
+                return None
+            while len(self.added) > mark:          # undo this attempt (lines too), try the next
+                self.remove(self.added.pop())
+            err = f"D+/D- swap sides between {T1['ref']} and {T2['ref']} and no room for a via crossover"
+        if swap:
+            self.debug = {"crossover": self.xdebug}
+        return err or f"no room for the pair between {T1['ref']} and {T2['ref']}"
 
     def match(self) -> float:
         """Bumps on the shorter track's coupled segments (longest first) until the skew is in
@@ -679,7 +879,9 @@ class PairRouter:
                 L = math.hypot(it[4][0] - it[3][0], it[4][1] - it[3][1])
                 cands += [(L - 0.01, tuple(it[3]), tuple(it[4]), 1.0, it[5]),
                           (L - 0.02, tuple(it[3]), tuple(it[4]), -1.0, it[5])]
+        self.match_log = []
         for L, a, b, side, tw in sorted(cands, key=lambda t: -t[0]):
+            self.match_log.append([round(L, 2), [round(v, 2) for v in a], [round(v, 2) for v in b], side])
             if need <= SKEW_TOL / 3:
                 break
             item = next((it for it in self.added if it[0] == "t" and it[2] == short and
@@ -711,6 +913,8 @@ class PairRouter:
     def route(self, pair) -> dict:
         self.pair, self.added, self.stub_ids, self.coupled = pair, [], set(), []
         self.debug = None
+        self.crossovers = 0
+        self.xdebug = []
         P, N = pair["p"], pair["n"]
         rep = {"p": P, "n": N, "ok": False}
         if P not in self.c.nets or N not in self.c.nets:
@@ -749,8 +953,20 @@ class PairRouter:
             (ppd, _f1, ppb), (npd, _f2, npb) = pp, nn
             a, b = self.pos(ppd), self.pos(npd)
             mid = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
-            fc = self.pos(fp)
-            d = _snap(mid[0] - fc[0], mid[1] - fc[1])
+            # the pair leaves across its two pins, on the side away from the body's centre (the
+            # footprint origin is no guide: a terminal block's is pin 1); when the pins sit on a
+            # line through the centre, towards the rest of the pair's parts
+            cy_ = fp.GetCourtyard(pcbnew.F_CrtYd)
+            bb = cy_.BBox() if cy_.OutlineCount() else fp.GetBoundingBox(False)
+            fc = (mm(bb.GetCenter().x), mm(bb.GetCenter().y))
+            nx, ny = -(a[1] - b[1]), a[0] - b[0]
+            dd = nx * (mid[0] - fc[0]) + ny * (mid[1] - fc[1])
+            if abs(dd) < 0.05 * math.hypot(nx, ny):
+                others = [self.pos(by[r]["fp"]) for r in by if r != ref]
+                if others:
+                    ox, oy = sum(q[0] for q in others) / len(others), sum(q[1] for q in others) / len(others)
+                    dd = nx * (ox - mid[0]) + ny * (oy - mid[1])
+            d = _snap(nx, ny) if dd >= 0 else _snap(-nx, -ny)
             tw = max(self.c.rules["min_track"], min(w, self.short_side(ppb) * 0.8, self.short_side(npb) * 0.8))
             return {"P": a, "N": b, "dir": d, "w": tw, "ref": ref, "pads": (ppd, npd), "fp": fp}
 
@@ -812,6 +1028,10 @@ class PairRouter:
         rep.update(ok=True, length_p_mm=round(self.path_len(P), 2), length_n_mm=round(self.path_len(N), 2),
                    skew_mm=round(skew, 3), skew_before_mm=round(skew_before, 3), width=w, gap=pair["gap"],
                    coupled_mm=round(sum(_length(l[P]) for l in self.coupled), 2))
+        if self.crossovers:
+            rep["crossovers"] = self.crossovers
+        if abs(skew) > SKEW_TOL:
+            rep["match_log"] = getattr(self, "match_log", [])[:12]
         return rep
 
 

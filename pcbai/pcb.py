@@ -259,7 +259,8 @@ PAIR_CLASSES = [t[3] for t in PAIR_TYPES]
 FAST_NET = re.compile(r"USB_D|SCK|SCL|CLK|SWCLK|MCO|OSC|XTAL|SPI|SDIO|ETH|TX|RX|MOSI|MISO|SW_", re.I)
 LAYOUT_WHY = {"decoupling": "decoupling capacitor", "bulk": "bulk capacitor",
               "hot_loop": "regulator input loop", "switch_node": "switch node",
-              "feedback": "feedback divider", "crystal": "crystal"}
+              "feedback": "feedback divider", "crystal": "crystal",
+              "connector": "connector opening at the board edge, facing out"}
 ESD_VALUE = re.compile(r"USBLC|TPD\d|ESD|PESD|SP05|PRTR", re.I)
 SHIELD_NET = re.compile(r"SHIELD|CHASSIS|EARTH", re.I)
 RETURN_GAP_WARN = 2.0       # mm without a reference plane that is worth a look on a slow net
@@ -705,7 +706,9 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
         if not it["ok"]:
             rep.warnings.append(f"repair: could not join {it['net'].split('/')[-1]} from {it['from']} to {it['to']}")
     for it in rep.routing.get("layout", []):
-        if not it["ok"]:
+        if not it["ok"] and it["kind"] == "connector" and "faces" in it.get("note", ""):
+            rep.warnings.append(f"placement: {it['ref']} {it['note']} (plug or wire would go in from the board side)")
+        elif not it["ok"]:
             rep.warnings.append(f"placement: {it['ref']} is {it['dist_mm']} mm from {it['target']} "
                                 f"({LAYOUT_WHY[it['kind']]}; aim for {it['limit_mm']} mm or less)")
     usb = plan["rules"]["classes"].get("USB", {}).get("nets")

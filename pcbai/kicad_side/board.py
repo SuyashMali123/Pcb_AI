@@ -59,10 +59,34 @@ def load_fp(fp_id: str, libs: dict[str, str]):
 
 # ----------------------------------------------------------------------------- geometry
 
+def pair_flips(a_pads, a_center, b_pads, b_center) -> bool:
+    """True if a differential pair leaving part A (P, N pad xy) and entering part B would have to
+    cross: the pins' order across A's exit direction differs from their order across the
+    direction the pair arrives at B in (a turn never swaps it). Exit = outward from the part's
+    centre (of the courtyard) across the pins."""
+    def out(pads, c, other):
+        # across the two pins, on the side away from the body's centre (towards the other part
+        # when the pins sit on a line through the centre)
+        vx, vy = pads[0][0] - pads[1][0], pads[0][1] - pads[1][1]
+        nx, ny = -vy, vx
+        mx, my = (pads[0][0] + pads[1][0]) / 2, (pads[0][1] + pads[1][1]) / 2
+        d = nx * (mx - c[0]) + ny * (my - c[1])
+        if abs(d) < 0.05 * math.hypot(nx, ny):
+            d = nx * (other[0] - mx) + ny * (other[1] - my)
+        return (nx, ny) if d >= 0 else (-nx, -ny)
+
+    def order(pads, heading):
+        vx, vy = pads[0][0] - pads[1][0], pads[0][1] - pads[1][1]
+        return vx * -heading[1] + vy * heading[0] >= 0
+    da, db = out(a_pads, a_center, b_center), out(b_pads, b_center, a_center)
+    return order(a_pads, da) != order(b_pads, (-db[0], -db[1]))
+
+
 class Part:
     def __init__(self, ref: str, fp, block: str):
         self.ref, self.fp, self.block = ref, fp, block
         self.geo: dict[int, tuple[tuple[float, float, float, float], dict[str, tuple[float, float]]]] = {}
+        self.outer: dict[int, tuple[float, float, float, float]] = {}
         for rot in (0, 90, 180, 270):
             fp.SetPosition(pcbnew.VECTOR2I(0, 0))
             fp.SetOrientationDegrees(rot)
@@ -76,6 +100,12 @@ class Part:
                 if pad.GetNumber():
                     pads.setdefault(pad.GetNumber(), (mm(pad.GetPosition().x), mm(pad.GetPosition().y)))
             self.geo[rot] = (box, pads)
+            sx = [box]                         # courtyard and silkscreen: what must stay on the board
+            for g in fp.GraphicalItems():
+                if g.GetLayer() in (pcbnew.F_SilkS, pcbnew.B_SilkS) and not isinstance(g, pcbnew.PCB_TEXT):
+                    gb = g.GetBoundingBox()
+                    sx.append((mm(gb.GetLeft()), mm(gb.GetTop()), mm(gb.GetRight()), mm(gb.GetBottom())))
+            self.outer[rot] = (min(q[0] for q in sx), min(q[1] for q in sx), max(q[2] for q in sx), max(q[3] for q in sx))
         fp.SetOrientationDegrees(0)
         self.x = self.y = 0.0
         self.rot = 0
@@ -87,6 +117,10 @@ class Part:
         y = self.y if y is None else y
         (x0, y0, x1, y1), _ = self.geo[self.rot if rot is None else rot]
         return (x + x0, y + y0, x + x1, y + y1)
+
+    def center(self, x: float | None = None, y: float | None = None, rot: int | None = None):
+        b = self.box(x, y, rot)
+        return ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
 
     def pad(self, num: str, x: float | None = None, y: float | None = None, rot: int | None = None):
         _, pads = self.geo[self.rot if rot is None else rot]
@@ -152,7 +186,14 @@ class Placer:
         m = p.edge_marker()
         rot = {"top": 180, "bottom": 0, "left": 270, "right": 90}[side] if m is not None and m > 0 else \
             {"top": 0, "bottom": 180, "left": 90, "right": 270}[side]
-        (bx0, by0, bx1, by1), _ = p.geo[rot]
+        if m is None:                      # no edge mark: turn the mating face (away from the pins) out
+            for r in (0, 90, 180, 270):
+                box, pads = p.geo[r]
+                if layout_check.mating_side(box, list(pads.values())) == side:
+                    rot = r
+                    break
+        bx0, by0, bx1, by1 = p.outer[rot]           # flush with the courtyard or the silk, whichever is out
+        bx0, by0, bx1, by1 = bx0 - 0.05, by0 - 0.05, bx1 + 0.05, by1 + 0.05
         cx = self.x0 + self.w * along
         cy = self.y0 + self.h * along
         if m is not None:
@@ -205,14 +246,9 @@ class Placer:
                     cost += (t[2] if len(t) > 2 else 1.0) * math.hypot(px - tx, py - ty)
                 cost += 0.05 * (rot % 180 != 0)
                 if pair_ends:        # keep a differential pair's order (no crossing between the ends)
-                    for (ap, an), (pp, pn) in pair_ends:
-                        ppx, ppy = p.pad(pp, x, y, rot)
-                        pnx, pny = p.pad(pn, x, y, rot)
-                        ux, uy = (ppx + pnx) / 2 - (ap[0] + an[0]) / 2, (ppy + pny) / 2 - (ap[1] + an[1]) / 2
-                        sa = ux * (ap[1] - an[1]) - uy * (ap[0] - an[0])
-                        sb = ux * (ppy - pny) - uy * (ppx - pnx)
-                        if sa * sb < 0:
-                            cost += 5.0
+                    for (ap, an, ac), (pp, pn) in pair_ends:
+                        if pair_flips((ap, an), ac, (p.pad(pp, x, y, rot), p.pad(pn, x, y, rot)), p.center(x, y, rot)):
+                            cost += 15.0
                 if best is None or cost < best[0]:
                     best = (cost, x, y, rot)
         return best
@@ -328,7 +364,8 @@ class Placer:
                 mine = {self.pad_net.get((r, q)): q for q in p.geo[0][1]}
                 if dp["p"] in mine and dp["n"] in mine and dp["p"] in a_nets and dp["n"] in a_nets \
                         and r.startswith("U"):
-                    ends.append(((a.pad(a_nets[dp["p"]][0]), a.pad(a_nets[dp["n"]][0])), (mine[dp["p"]], mine[dp["n"]])))
+                    ap, an = self.pair_pads(anchor, dp, near)
+                    ends.append(((a.pad(ap), a.pad(an), a.center()), (mine[dp["p"]], mine[dp["n"]])))
             spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, pair_ends=ends)
             if spot is None:
                 spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, radius=40, pair_ends=ends)
@@ -355,12 +392,61 @@ class Placer:
                              f"{a.box()[3] - a.box()[1]:.1f} mm); make the board larger")
         self.cluster(block_refs)
 
+    def _turn(self, members: list[str], k: int) -> dict[str, tuple[float, float, int]]:
+        """Member positions with the whole group turned by k degrees (KiCad's sense) about 0,0."""
+        if k == 0:
+            return {r: (self.parts[r].x, self.parts[r].y, self.parts[r].rot) for r in members}
+        c, s_ = round(math.cos(math.radians(k))), round(math.sin(math.radians(k)))
+        sgn = 1
+        for r in members:                       # the sense KiCad rotates pads in, from a part's pads
+            g0, gk = self.parts[r].geo[0][1], self.parts[r].geo[k][1]
+            far = [q for q in g0 if abs(g0[q][0]) + abs(g0[q][1]) > 0.3]
+            if far:
+                x, y = g0[far[0]]
+                sgn = 1 if abs(gk[far[0]][0] - (x * c + y * s_)) + abs(gk[far[0]][1] - (-x * s_ + y * c)) < 0.01 else -1
+                break
+        out = {}
+        for r in members:
+            p = self.parts[r]
+            out[r] = (p.x * c + sgn * p.y * s_, -sgn * p.x * s_ + p.y * c, (p.rot + k) % 360)
+        return out
+
+    def pair_pads(self, ref: str, dp: dict, toward, pos=None):
+        """The part's P and N pads nearest a point (a pass-through ESD part has two of each)."""
+        part = self.parts[ref]
+        x, y, rot = pos if pos else (part.x, part.y, part.rot)
+        res = []
+        for net in (dp["p"], dp["n"]):
+            qs = [q for q in part.geo[0][1] if self.pad_net.get((ref, q)) == net]
+            res.append(min(qs, key=lambda q: math.hypot(part.pad(q, x, y, rot)[0] - toward[0],
+                                                       part.pad(q, x, y, rot)[1] - toward[1])))
+        return res
+
+    def _pair_cross(self, pos: dict[str, tuple[float, float, int]]) -> int:
+        """Differential pairs whose order flips between a moved part and a placed one."""
+        n = 0
+        for dp in self.plan.get("diff_pairs", []):
+            def has(r):
+                nets = {self.pad_net.get((r, q)) for q in self.parts[r].geo[0][1]}
+                return r[0] in "UJ" and dp["p"] in nets and dp["n"] in nets
+            fixed = [o for o, q in self.parts.items() if q.placed and o not in pos and has(o)]
+            for r, (x, y, rot) in pos.items():
+                if not has(r):
+                    continue
+                # its neighbour in the chain: the nearest placed part on the pair
+                for o in sorted(fixed, key=lambda o: math.hypot(self.parts[o].x - x, self.parts[o].y - y))[:1]:
+                    po = self.parts[o]
+                    mp, mn = self.pair_pads(r, dp, (po.x, po.y), (x, y, rot))
+                    op, on = self.pair_pads(o, dp, (x, y))
+                    if pair_flips((po.pad(op), po.pad(on)), po.center(),
+                                  (self.parts[r].pad(mp, x, y, rot), self.parts[r].pad(mn, x, y, rot)),
+                                  self.parts[r].center(x, y, rot)):
+                        n += 1
+        return n
+
     def drop_cluster(self, members: list[str], gap: float = CLUSTER_GAP) -> bool:
-        boxes = [self.parts[r].box() for r in members]
-        bx0 = min(b[0] for b in boxes)
-        by0 = min(b[1] for b in boxes)
-        bx1 = max(b[2] for b in boxes)
-        by1 = max(b[3] for b in boxes)
+        """Put a placed-relative group on the board: the spot (and quarter turn of the whole group)
+        nearest the parts it connects to, keeping differential pairs from crossing."""
         mine = set(members)
         links: list[tuple[float, float, float]] = []   # x, y, weight of placed parts connected
         for r in members:
@@ -373,28 +459,41 @@ class Placer:
         sensitive = any(r in self.plan.get("thermal_sensitive", []) for r in members)
         best = None
         step = 0.5
-        ys = [self.area[1] - by0 + i * step for i in range(int((self.area[3] - self.area[1] - (by1 - by0)) / step) + 1)]
-        xs = [self.area[0] - bx0 + i * step for i in range(int((self.area[2] - self.area[0] - (bx1 - bx0)) / step) + 1)]
-        cx_mid, cy_mid = (bx0 + bx1) / 2, (by0 + by1) / 2
-        for ox in xs:
-            for oy in ys:
-                moved = [(b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy) for b in boxes]
-                if any(overlaps(m, o, gap) for m in moved for o in self.obstacles):
-                    continue
-                cx, cy = cx_mid + ox, cy_mid + oy
-                cost = sum(w * math.hypot(cx - lx, cy - ly) for lx, ly, w in links)
-                if not links:  # first cluster: centre of the board
-                    cost = math.hypot(cx - (self.x0 + self.w / 2), cy - (self.y0 + self.h / 2))
-                if sensitive:
-                    cost += sum(400.0 / max(1.0, math.hypot(cx - h.x, cy - h.y)) for h in hot)
-                if best is None or cost < best[0]:
-                    best = (cost, ox, oy)
+        turns = (0, 90, 180, 270) if links else (0,)
+        for k in turns:
+            pos = self._turn(members, k)
+            boxes = [self.parts[r].box(*pos[r]) for r in members]
+            bx0 = min(b[0] for b in boxes)
+            by0 = min(b[1] for b in boxes)
+            bx1 = max(b[2] for b in boxes)
+            by1 = max(b[3] for b in boxes)
+            ys = [self.area[1] - by0 + i * step for i in range(int((self.area[3] - self.area[1] - (by1 - by0)) / step) + 1)]
+            xs = [self.area[0] - bx0 + i * step for i in range(int((self.area[2] - self.area[0] - (bx1 - bx0)) / step) + 1)]
+            cx_mid, cy_mid = (bx0 + bx1) / 2, (by0 + by1) / 2
+            for ox in xs:
+                for oy in ys:
+                    cx, cy = cx_mid + ox, cy_mid + oy
+                    cost = sum(w * math.hypot(cx - lx, cy - ly) for lx, ly, w in links)
+                    if not links:  # first cluster: centre of the board
+                        cost = math.hypot(cx - (self.x0 + self.w / 2), cy - (self.y0 + self.h / 2))
+                    cost += 0.5 * (k != 0)
+                    if best is not None and cost >= best[0]:
+                        continue            # the pair check below only adds cost
+                    moved = [(b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy) for b in boxes]
+                    if any(overlaps(m, o, gap) for m in moved for o in self.obstacles):
+                        continue
+                    if sensitive:
+                        cost += sum(400.0 / max(1.0, math.hypot(cx - h.x, cy - h.y)) for h in hot)
+                    cross = self._pair_cross({r: (x + ox, y + oy, rot) for r, (x, y, rot) in pos.items()})
+                    cost += 25.0 * cross
+                    if best is None or cost < best[0]:
+                        best = (cost, ox, oy, pos)
         if best is None:
             return False
-        _c, ox, oy = best
+        _c, ox, oy, pos = best
         for r in members:
-            p = self.parts[r]
-            self.commit(p, p.x + ox, p.y + oy, p.rot)
+            x, y, rot = pos[r]
+            self.commit(self.parts[r], x + ox, y + oy, rot)
         return True
 
 
@@ -635,7 +734,7 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             made=made, joins=joins, add_track=add_track, path_clear=path_clear, in_rule_area=in_rule_area,
             pre_done=pre_done, keep=_KEEP, x0=x0, y0=y0, w=w, h=h, edge=edge, bx0=x0 + edge, by0=y0 + edge,
             bx1=x0 + w - edge, by1=y0 + h - edge, track_areas=[_bbox_mm(z.Outline()) for z in areas["t"]],
-            courtyards=courtyards)
+            courtyards=courtyards, bsegs=[])
         pair_report = diffpair.route_pairs(ctx, plan["diff_pairs"])
 
     # thermal: a part's thermal pad (exposed pad, power tab) connects solidly to the planes and,
@@ -1241,7 +1340,7 @@ def reapply_fanout(board, plan: dict) -> None:
         b = (MM(it["b"][0]), MM(it["b"][1]))
         if ("t", min(a, b), max(a, b)) in have and ("via" not in it or ("v", b[0], b[1]) in have):
             continue   # the router kept it
-        if it.get("thermal"):        # a thermal via on its own
+        if it.get("thermal") or it.get("alone"):        # a via on its own (thermal, pair crossover)
             if ("v", b[0], b[1]) not in have:
                 v = pcbnew.PCB_VIA(board)
                 v.SetPosition(pcbnew.VECTOR2I(b[0], b[1]))
@@ -1255,7 +1354,7 @@ def reapply_fanout(board, plan: dict) -> None:
         t.SetStart(pcbnew.VECTOR2I(MM(it["a"][0]), MM(it["a"][1])))
         t.SetEnd(pcbnew.VECTOR2I(MM(it["b"][0]), MM(it["b"][1])))
         t.SetWidth(MM(it["w"]))
-        t.SetLayer(pcbnew.F_Cu)
+        t.SetLayer(board.GetLayerID(it.get("layer", "F.Cu")))
         t.SetNet(nets[it["net"]])
         t.SetLocked(True)
         board.Add(t)
@@ -1345,6 +1444,10 @@ def do_import(plan: dict) -> None:
     netmap = {n: board.FindNet(n) for n in {t.GetNetname() for t in board.GetTracks()}
               | {q.GetNetname() for fp in board.GetFootprints() for q in fp.Pads()} if n}
     repaired = repair.repair(board, plan, netmap, _KEEP)
+    if any(r.get("ripped_up") for r in repaired):     # ripped segments can leave stubs and T's
+        board.BuildConnectivity()
+        dangling += remove_dangling(board)
+        t_split += split_t_junctions(board)
     hidden = tidy_silk(board, plan)
     import emi
     gnd = board.FindNet(plan.get("gnd_net", "GND"))

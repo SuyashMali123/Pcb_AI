@@ -266,47 +266,114 @@ def _ends(grid, island, layers, other_pts):
     return out
 
 
-def repair(board, plan: dict, nets: dict, keep: list) -> list[dict]:
-    skip = set(plan.get("planes", {}).values()) | {plan.get("gnd_net", "GND")}
-    layers = [pcbnew.F_Cu, pcbnew.B_Cu]
+def _closest(isl):
+    best = None
+    for a in range(len(isl)):
+        for b in range(a + 1, len(isl)):
+            for pa in _points(isl[a]):
+                for pb in _points(isl[b]):
+                    d = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+                    if best is None or d < best[0]:
+                        best = (d, a, b, pa, pb)
+    return best
+
+
+def _rel(pt):
+    return [round(pt[0] - 100, 2), round(pt[1] - 100, 2)]
+
+
+def _connect(board, plan, net, nets, keep, layers, added) -> tuple[bool, list[dict], tuple | None]:
+    """Join the islands of one net, closest first. Returns (all joined, report, the failed gap)."""
     classes = plan["rules"].get("classes", {})
+    report = []
+    for _round in range(6):
+        isl = islands(board, net)
+        if len(isl) < 2:
+            return True, report, None
+        _d, a, b, pa, pb = _closest(isl)
+        tw = next((c["track"] for c in classes.values() if net in c.get("nets", [])), plan["rules"]["track"])
+        tw = min(tw, 0.4)
+        x0, x1 = min(pa[0], pb[0]) - MARGIN, max(pa[0], pb[0]) + MARGIN
+        y0, y1 = min(pa[1], pb[1]) - MARGIN, max(pa[1], pb[1]) + MARGIN
+        grid = Grid(board, plan, net, x0, y0, x1, y1, tw, layers)
+        starts = _ends(grid, isl[a], layers, None)
+        goals = _ends(grid, isl[b], layers, None)
+        path = grid.search(starts, goals) if starts and goals else None
+        if path is None:
+            return False, report, (pa, pb)
+        added += _draw(board, grid, path, nets[net], tw, keep)
+        report.append({"net": net, "ok": True, "from": _rel(pa), "to": _rel(pb), "cells": len(path)})
+    return len(islands(board, net)) < 2, report, None
+
+
+def _blockers(board, net, pa, pb, margin, protected):
+    """Other nets' track segments in the box around a failed gap."""
+    x0, x1 = min(pa[0], pb[0]) - margin, max(pa[0], pb[0]) + margin
+    y0, y1 = min(pa[1], pb[1]) - margin, max(pa[1], pb[1]) + margin
+    out = []
+    for t in board.GetTracks():
+        n = t.GetNetname()
+        if n == net or n in protected or isinstance(t, pcbnew.PCB_VIA):
+            continue
+        ax, ay, bx, by = mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y)
+        if max(ax, bx) >= x0 and min(ax, bx) <= x1 and max(ay, by) >= y0 and min(ay, by) <= y1:
+            out.append(t)
+    return out
+
+
+def repair(board, plan: dict, nets: dict, keep: list) -> list[dict]:
+    """Finish the connections the autorouter left open. If a connection is boxed in, rip up the
+    other nets' segments in its way, route it, then route those nets again (rip-up and reroute);
+    if any of them cannot be finished, everything is put back as it was."""
+    skip = set(plan.get("planes", {}).values()) | {plan.get("gnd_net", "GND")}
+    pair_nets = {n for dp in plan.get("diff_pairs", []) for n in (dp["p"], dp["n"])}
+    layers = [pcbnew.F_Cu, pcbnew.B_Cu]
     report = []
     for net in sorted({t.GetNetname() for t in board.GetTracks()} | {p.GetNetname() for fp in board.GetFootprints()
                                                                     for p in fp.Pads()}):
         if not net or net in skip or net.startswith("unconnected-"):
             continue
-        for _round in range(4):
-            isl = islands(board, net)
-            if len(isl) < 2:
+        added: list = []
+        ok, rep, gap = _connect(board, plan, net, nets, keep, layers, added)
+        report += rep
+        if ok:
+            continue
+        done = False
+        for margin in (0.8, 1.6, 3.0):
+            pa, pb = gap
+            ripped = _blockers(board, net, pa, pb, margin, skip | pair_nets)
+            if not ripped:
+                continue
+            victims = sorted({t.GetNetname() for t in ripped})
+            for t in ripped:
+                keep.append(t)
+                board.Remove(t)
+            new: list = []
+            ok, rep2, _g = _connect(board, plan, net, nets, keep, layers, new)
+            rerouted = []
+            if ok:
+                for v in victims:
+                    vok, vrep, _g = _connect(board, plan, v, nets, keep, layers, new)
+                    rerouted += vrep
+                    ok = ok and vok
+            if ok:
+                report += rep2
+                report.append({"net": net, "ok": True, "from": _rel(pa), "to": _rel(pb),
+                               "ripped_up": victims, "rerouted": len(rerouted)})
+                done = True
                 break
-            best = None
-            for a in range(len(isl)):
-                for b in range(a + 1, len(isl)):
-                    for pa in _points(isl[a]):
-                        for pb in _points(isl[b]):
-                            d = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
-                            if best is None or d < best[0]:
-                                best = (d, a, b, pa, pb)
-            _d, a, b, pa, pb = best
-            tw = next((c["track"] for c in classes.values() if net in c.get("nets", [])), plan["rules"]["track"])
-            tw = min(tw, 0.4)
-            x0, x1 = min(pa[0], pb[0]) - MARGIN, max(pa[0], pb[0]) + MARGIN
-            y0, y1 = min(pa[1], pb[1]) - MARGIN, max(pa[1], pb[1]) + MARGIN
-            grid = Grid(board, plan, net, x0, y0, x1, y1, tw, layers)
-            starts = _ends(grid, isl[a], layers, None)
-            goals = _ends(grid, isl[b], layers, None)
-            path = grid.search(starts, goals) if starts and goals else None
-            if path is None:
-                report.append({"net": net, "ok": False, "from": [round(pa[0] - 100, 2), round(pa[1] - 100, 2)],
-                               "to": [round(pb[0] - 100, 2), round(pb[1] - 100, 2)]})
-                break
-            _draw(board, grid, path, nets[net], tw, keep)
-            report.append({"net": net, "ok": True, "from": [round(pa[0] - 100, 2), round(pa[1] - 100, 2)],
-                           "to": [round(pb[0] - 100, 2), round(pb[1] - 100, 2)], "cells": len(path)})
+            for t in new:                      # undo: the new copper out, the ripped segments back
+                board.Remove(t)
+            for t in ripped:
+                board.Add(t)
+        if not done:
+            pa, pb = gap
+            report.append({"net": net, "ok": False, "from": _rel(pa), "to": _rel(pb)})
     return report
 
 
 def _draw(board, grid, path, netinfo, tw, keep):
+    made = []
     # collapse runs of the same direction on the same layer into single segments; vias at layer changes
     pts = [path[0]]
     for k in range(1, len(path)):
@@ -333,6 +400,7 @@ def _draw(board, grid, path, netinfo, tw, keep):
             v.SetNet(netinfo)
             board.Add(v)
             keep.append(v)
+            made.append(v)
             continue
         if (ax, ay) == (bx, by):
             continue
@@ -344,3 +412,5 @@ def _draw(board, grid, path, netinfo, tw, keep):
         t.SetNet(netinfo)
         board.Add(t)
         keep.append(t)
+        made.append(t)
+    return made

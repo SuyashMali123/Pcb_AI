@@ -317,7 +317,7 @@ def cmd_pcb(args: argparse.Namespace) -> int:
     if lay:
         bad = [i for i in lay if not i["ok"]]
         print(f"placement: {len(lay) - len(bad)} of {len(lay)} critical distances within limits "
-              "(decoupling, regulator loop, switch node, feedback)")
+              "(decoupling, regulator loop, switch node, feedback, edge connectors)")
     if r.get("repaired"):
         print(f"repair: {sum(1 for f in r['repaired'] if f['ok'])} of {len(r['repaired'])} open connections "
               "finished after the autorouter")

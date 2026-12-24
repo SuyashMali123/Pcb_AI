@@ -264,9 +264,22 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   from each supply pin, buck small input capacitor <= 2 mm and bulk <= 3 mm from VIN, inductor
   <= 2 mm from SW, feedback divider <= 3 mm from FB, bulk capacitors <= 6 mm, crystal <= 4 mm;
   anything over is a warning with the distance;
+- **edge connectors face out**: a connector's opening (where the plug or wire goes in) is found
+  from the footprint, either its "PCB Edge" mark or the side of the body reaching furthest from
+  its pins (right-angle headers, terminal blocks, JST side-entry). It is turned to the edge and
+  placed flush with its courtyard or silkscreen. The check measures every edge connector:
+  opening on the edge the spec asked for, within 1 mm, facing out;
+- **pair order kept from part to part**: a differential pair has to leave one part and enter the
+  next without crossing. Which side D+ is on is taken across each part's pins (a turn never
+  swaps it, and turning a part does not change it). The placer turns whole groups (the MCU and
+  its capacitors) so the pair need not cross. Where it must (fixed pinouts on both ends), the
+  pair router makes a via crossover at whichever end has room: a via beside the line, the
+  bottom layer under the partner, a via beside the pin (none for a through-hole pin);
 - **repair router**: connections the autorouter leaves open are finished by an A* router on the
   outer layers (0.1 mm grid, 0/45/90 degrees, vias between layers, fab clearance to all other
-  copper, keepouts and the edge), and reported;
+  copper, keepouts and the edge), and reported. A connection that is boxed in gets rip-up and
+  reroute: the other nets' segments in its way come out, it is routed, they are routed again,
+  and if any of them cannot be, everything goes back as it was;
 - **EMI**: GND pours on both outer layers (kept back from the differential pair so it stays an
   edge-coupled microstrip), GND stitching vias every 4 mm along the board edge and on a 6 mm grid
   wherever they clear everything, and a return-path check that every signal track has a plane

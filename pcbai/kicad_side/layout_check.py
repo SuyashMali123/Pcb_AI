@@ -10,7 +10,9 @@ The distances a reviewer looks at first, as the gap between the copper of the tw
   radiates; the small capacitor carries the fastest edges);
 - the inductor within 2 mm of the switch pin (the switch node is the noisiest copper);
 - the feedback divider within 3 mm of the FB pin (it picks up noise otherwise);
-- a crystal within 4 mm of the MCU's oscillator pins.
+- a crystal within 4 mm of the MCU's oscillator pins;
+- every connector on a board edge has its mating face (where the plug or wire goes in) at that
+  edge, within 1 mm, facing out.
 """
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ HOT_LOOP_BULK_MM = 3.0     # a bulk input capacitor next to it
 INDUCTOR_MM = 2.0
 FEEDBACK_MM = 3.0
 CRYSTAL_MM = 4.0
+EDGE_MM = 1.0              # connector mating face (courtyard) to the board edge
+MATING_RATIO = 1.25        # the mating side reaches this much further from the pins than the back
 SMALL_CAP_F = 1.0e-6
 UNITS = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3}
 
@@ -43,6 +47,63 @@ def farads(value: str) -> float | None:
     if m.group(3):                                   # 4u7 style
         v += float("0." + m.group(3)) * UNITS.get(m.group(2), 1.0)
     return v
+
+
+def mating_side(box: tuple, pads: list[tuple[float, float]]) -> str | None:
+    """Which side of a connector's body the plug or wire goes into: the side reaching furthest
+    from its pins (a right-angle connector's pins are at the back; the housing runs forward to the
+    opening). None when the body is about symmetric around the pins (vertical connectors)."""
+    if not pads:
+        return None
+    cx = sum(p[0] for p in pads) / len(pads)
+    cy = sum(p[1] for p in pads) / len(pads)
+    x0, y0, x1, y1 = box
+    reach = {"top": cy - y0, "bottom": y1 - cy, "left": cx - x0, "right": x1 - cx}
+    back = {"top": "bottom", "bottom": "top", "left": "right", "right": "left"}
+    # front-to-back on each axis on its own (a long pin row must not hide a short asymmetry)
+    side = max(reach, key=lambda k: reach[k] - reach[back[k]])
+    return side if reach[side] > MATING_RATIO * reach[back[side]] + 0.2 else None
+
+
+def edge_marker(fp):
+    """Position (mm) of a footprint's 'PCB Edge' marker text, if it has one."""
+    for it in fp.GraphicalItems():
+        if isinstance(it, pcbnew.PCB_TEXT) and "edge" in it.GetText().lower():
+            return mm(it.GetPosition().x), mm(it.GetPosition().y)
+    return None
+
+
+def connectors(board, plan: dict) -> list[dict]:
+    """Edge connectors: mating face on the edge the spec asked for, facing out."""
+    out = []
+    edge = board.GetBoardEdgesBoundingBox()
+    bx0, by0, bx1, by1 = mm(edge.GetLeft()), mm(edge.GetTop()), mm(edge.GetRight()), mm(edge.GetBottom())
+    sides = plan.get("edge_side", {})
+    for ref in plan.get("edge_parts", []):
+        fp = board.FindFootprintByReference(ref)
+        if fp is None:
+            continue
+        want = sides.get(ref, "top")
+        marker = edge_marker(fp)
+        cy_ = fp.GetCourtyard(pcbnew.F_CrtYd)
+        bb = cy_.BBox() if cy_.OutlineCount() else fp.GetBoundingBox(False)
+        box = (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
+        if marker:
+            x, y = marker
+            d = {"top": abs(y - by0), "bottom": abs(by1 - y), "left": abs(x - bx0), "right": abs(bx1 - x)}[want]
+            face, note = want, "PCB-edge mark of the footprint"
+        else:
+            pads = [(mm(p.GetPosition().x), mm(p.GetPosition().y)) for p in fp.Pads() if p.GetNumber()]
+            face = mating_side(box, pads)
+            if face is None:
+                continue                       # vertical connector: no mating direction to check
+            d = {"top": box[1] - by0, "bottom": by1 - box[3], "left": box[0] - bx0, "right": bx1 - box[2]}[want]
+            note = "mating face from the body around the pins"
+        ok_face = face == want
+        out.append({"kind": "connector", "ref": ref, "target": f"{want} edge", "dist_mm": round(max(d, 0.0), 2),
+                    "limit_mm": EDGE_MM, "ok": ok_face and d <= EDGE_MM + 1e-6,
+                    "note": note if ok_face else f"opening faces {face}, not the {want} edge"})
+    return out
 
 
 def bare(net: str) -> str:
@@ -138,4 +199,4 @@ def check(board, plan: dict) -> list[dict]:
         if mates:
             d, u = min(mates)
             item("crystal", y, u, d, CRYSTAL_MM)
-    return out
+    return out + connectors(board, plan)
