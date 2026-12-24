@@ -194,13 +194,25 @@ python -m pcbai pcb designs/example/spec.yaml            # about 1 minute on an 
 ```
 check: ERC 0 errors, 0 warnings; netlist matches the design
 placing and routing usb_sensor_node (4 layers, 50 x 40 mm) ...
-routing: 216 tracks, 46 vias (44 plane fan-out), 352.6 mm of track
+routing: 197 tracks, 100 vias (43 plane fan-out), 283.5 mm of track
+thermal: U2 TPS62130 (buck, VQFN-16-1EP_3x3mm_P0.5mm_EP1.68x1.68mm_ThermalVias): 5 -> 3.3 V at 1.00 A, loss 0.32 W, theta_JA ~45 C/W, Tj ~54 C: ok
+EMI: 49 GND stitching vias, pour kept back from the diff pair, return path: all signals over a plane
+pair /USB_D+//USB_D-: 0.29 mm / 0.2 mm gap, 12.67 mm coupled, skew -0.962 mm
 DRC violations: 0 errors, 0 warnings
 DRC unconnected: 0 errors, 0 warnings
 DRC parity: 0 errors, 0 warnings
 DRC footprint_internal: 0 errors, 4 warnings warning:hole_clearance
 outputs: 20 files in build/designs/usb_sensor_node (fab/ holds gerbers, drill, BOM, positions)
+review: build/designs/usb_sensor_node/usb_sensor_node_review.md (what passed, and what still needs a human look)
 ```
+
+**Design review.** Every run writes `<name>_review.md`: a verdict ("Ready for human review" or
+"NOT READY"), a table of every automatic check with its result (ERC, netlist, DRC, IPC-2221
+power widths, differential-pair impedance and skew, regulator temperatures, thermal vias, GND
+stitching, return paths, decoupling on every IC supply, ESD at USB connectors), a checklist of
+what the tool cannot judge (footprints against ordering codes, mechanics, the regulator layout
+against its datasheet, stackup with the fab, real currents, BOM, silkscreen) plus every warning
+it raised, and the computed design values (divider ratios, soft start, pull-ups).
 
 The schematic is made and checked first (as above); then, in KiCad's own Python (`pcbnew`):
 
@@ -267,7 +279,7 @@ design does not leave the machine. `--passes N` sets its pass limit, `--no-outpu
 
 What it does not do yet: thermal simulation (the temperatures are estimates; use the datasheet's
 theta_JA where it matters), EMC simulation or pre-compliance (stitching and return paths are
-rules of thumb, not a radiated-emission prediction), pairs other than USB D+/D-, impedance for inner-layer (stripline) routing, copper pours on the outer layers, or any placement judgement the
+rules of thumb, not a radiated-emission prediction), pairs other than USB D+/D-, impedance for inner-layer (stripline) routing, or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools

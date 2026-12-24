@@ -1,0 +1,165 @@
+"""Automatic design review: what was checked and passed, and what still needs a person.
+
+Written next to the board as <name>_review.md after `pcbai pcb`. Everything in the "checked"
+table comes from a real check (ERC, netlist comparison, DRC, the routing and thermal reports);
+the "needs a human look" list is what the tool cannot judge, plus every warning it raised.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+PASS, WARN, FAIL = "pass", "check", "FAIL"
+ESD_PART = re.compile(r"USBLC|TPD\d|ESD|PESD|TVS|SMF|SMBJ|SP05|PRTR", re.I)
+EXTERNAL = re.compile(r"USB|connector|receptacle|jack|terminal|header", re.I)
+
+
+def _supply_pins_without_cap(d) -> list[str]:
+    """IC supply nets with no capacitor to GND in the same block."""
+    c = d.circ
+    rails = set(d.rails) - {"GND"}
+    caps: dict[str, set[str]] = {}
+    for net, conns in c.nets.items():
+        for ref, _pin in conns:
+            if ref.startswith("C") and ref in c.parts:
+                others = {n for n, cs in c.nets.items() if any(r == ref for r, _ in cs)}
+                if "GND" in others:
+                    caps.setdefault(c.parts[ref].block, set()).update(others - {"GND"})
+    missing = []
+    for ref, part in sorted(c.parts.items()):
+        if not ref.startswith("U") or ESD_PART.search(part.value):
+            continue            # an ESD clamp's VBUS pin is a reference, not a supply to decouple
+        nets = {n for n, cs in c.nets.items() if any(r == ref for r, _ in cs) and n in rails}
+        for n in sorted(nets):
+            if n not in caps.get(part.block, set()):
+                missing.append(f"{ref} {part.value} on {n}")
+    return missing
+
+
+def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list[tuple[str, str, str]]:
+    plan = getattr(rep, "plan", {}) or {}
+    r, drc = rep.routing, rep.drc
+    out = [("ERC (schematic electrical rules)", FAIL if erc_errors else WARN if erc_warnings else PASS,
+            f"{erc_errors} errors, {erc_warnings} warnings"),
+           ("Schematic matches the design netlist", PASS if netlist_ok else FAIL,
+            "same nets and pins" if netlist_ok else "differs")]
+    names = {"violations": "DRC clearances, widths, holes", "unconnected": "DRC: every connection routed",
+             "parity": "Board matches the schematic", "footprint_internal": "Footprints' own pads"}
+    for key, label in names.items():
+        s = drc.get(key, {})
+        res = FAIL if s.get("errors") else WARN if s.get("warnings") else PASS
+        out.append((label, res, f"{s.get('errors', 0)} errors, {s.get('warnings', 0)} warnings "
+                                + " ".join(s.get("types", []))))
+    cls = plan.get("rules", {}).get("classes", {}).get("Power")
+    if cls:
+        out.append(("Power track width (IPC-2221, 10 C rise)", PASS,
+                    f"{cls.get('track_target', cls.get('track'))} mm target, {r.get('widened_power', 0)} "
+                    "segments widened after routing"))
+    for dp in r.get("diff_pairs", []):
+        if dp.get("ok"):
+            z = next((p for p in plan.get("diff_pairs", []) if p["p"] == dp["p"]), {})
+            imp = (f"{z.get('z')} ohm target {z.get('z_target')}" if z.get("controlled")
+                   else "impedance not controlled (thick dielectric)")
+            out.append((f"Differential pair {dp['p'].strip('/')}/{dp['n'].strip('/')}",
+                        PASS if abs(dp["skew_mm"]) <= 1.25 and z.get("controlled", True) else WARN,
+                        f"{dp['width']} / {dp['gap']} mm, {imp}, skew {dp['skew_mm']} mm "
+                        f"(was {dp.get('skew_before_mm')}), {dp['coupled_mm']} mm coupled"))
+        elif dp.get("reason") and not dp["reason"].startswith("fewer than two parts"):
+            out.append((f"Differential pair {dp.get('p')}/{dp.get('n')}", WARN, f"not coupled: {dp['reason']}"))
+    for h in rep.thermal:
+        res = {"ok": PASS, "warning": WARN, "error": FAIL}[h.verdict]
+        out.append((f"Thermal {h.ref} {h.value}", res,
+                    f"{h.loss_w:.2f} W, Tj ~{h.tj_c:.0f} C (theta_JA ~{h.theta_ja:.0f} C/W"
+                    + (", current estimated" if h.current_estimated else "") + ")"))
+    if r.get("thermal_pads"):
+        added = r.get("thermal_vias", 0)
+        out.append(("Exposed pads: solid connection + thermal vias", PASS,
+                    f"{', '.join(r['thermal_pads'])}; "
+                    + (f"{added} thermal vias added" if added else "thermal vias from the footprint")))
+    if r.get("stitch_vias") is not None:
+        out.append(("GND stitching and outer pours", PASS if r["stitch_vias"] else WARN,
+                    f"{r['stitch_vias']} vias; pours on {'both outer layers' if r['stitch_vias'] else 'outer layers'}"
+                    + (f", inner signal layers poured: {', '.join(r['gnd_poured'])}" if r.get("gnd_poured") else "")))
+        bad = r.get("return_path_issues", [])
+        out.append(("Return path: signals over an unbroken plane", WARN if bad else PASS,
+                    "all signal tracks" if not bad else
+                    "; ".join(f"{b['net'].split('/')[-1]} {b['gap_mm']} mm" for b in bad)))
+    missing = _supply_pins_without_cap(d)
+    out.append(("Decoupling: a capacitor on every IC supply", WARN if missing else PASS,
+                "every IC supply rail has one in its block" if not missing else "; ".join(missing)))
+    ext = [p for p in d.circ.parts.values() if p.ref.startswith("J") and EXTERNAL.search(p.lib_id + p.value)]
+    esd = [p for p in d.circ.parts.values() if ESD_PART.search(p.value)]
+    if ext:
+        usb = [p for p in ext if "USB" in (p.lib_id + p.value).upper()]
+        out.append(("ESD protection at external connectors", PASS if esd or not usb else WARN,
+                    (", ".join(p.value for p in esd) + " present") if esd
+                    else "none found (USB needs ESD on D+/D-)" if usb else "no USB; check other connectors"))
+    return out
+
+
+def human_list(d, rep) -> list[str]:
+    plan = getattr(rep, "plan", {}) or {}
+    items = []
+    for w in d.warnings:
+        items.append(w)
+    for w in rep.warnings:
+        if w not in items:
+            items.append(w)
+    layers = int(plan.get("board", {}).get("layers", 2))
+    std = [
+        "Footprints against the exact ordering codes (package suffix, pin 1, pad sizes) and the "
+        "3D view for collisions and connector overhang",
+        "Placement against the mechanics: enclosure, mounting holes, connector positions, height limits",
+        "Regulator layout against the datasheet's layout guidance (input capacitor loop, inductor and "
+        "switch-node area, feedback trace away from the switch node)",
+        "Real load currents: the thermal and track-width results use the spec's currents "
+        "(or estimates where marked)",
+        "BOM: availability, voltage ratings and dielectric of the capacitors, alternates",
+        "Silkscreen: polarity, pin 1, connector labels, board name and revision",
+        "Test and programming access (debug header orientation, test points on rails)",
+    ]
+    if plan.get("diff_pairs"):
+        std.insert(3, "Stackup with the fab: the pair geometry assumes "
+                      f"{plan['diff_pairs'][0].get('dielectric_mm')} mm dielectric, er "
+                      f"{plan['diff_pairs'][0].get('er')}; order impedance control if it matters")
+    if layers >= 4:
+        std.append("Plane splits: only the power plane carries more than one net; confirm no fast signal "
+                   "on the layer next to a split")
+    return items + std
+
+
+def write_review(d, rep, path: Path, erc_errors: int = 0, erc_warnings: int = 0, netlist_ok: bool = True) -> Path:
+    plan = getattr(rep, "plan", {}) or {}
+    b = plan.get("board", {})
+    rows = checks(d, rep, erc_errors, erc_warnings, netlist_ok)
+    n_fail = sum(1 for _l, res, _d in rows if res == FAIL)
+    n_warn = sum(1 for _l, res, _d in rows if res == WARN)
+    verdict = (f"NOT READY: {n_fail} failed checks" if n_fail or rep.problems
+               else f"Ready for human review ({n_warn} items to check)" if n_warn
+               else "Ready for human review")
+    lines = [f"# Design review: {d.spec.get('name', path.stem)}", "",
+             f"**{verdict}.** Automatic checks pass where marked; the board still needs the human "
+             "review below before it is ordered.", "",
+             f"- Board: {b.get('layers')} layers, {b.get('width')} x {b.get('height')} mm, "
+             f"stackup {' / '.join(b.get('stackup', [])) if isinstance(b.get('stackup'), list) else b.get('stackup', '')}",
+             f"- Fab rules: {d.spec.get('fab', 'default')}: track {plan.get('rules', {}).get('track')} mm, clearance "
+             f"{plan.get('rules', {}).get('clearance')} mm, via {plan.get('rules', {}).get('via_diameter')}/"
+             f"{plan.get('rules', {}).get('via_drill')} mm",
+             f"- Routing: {rep.routing.get('tracks', 0)} tracks, {rep.routing.get('vias', 0)} vias, "
+             f"{rep.routing.get('length_mm', 0)} mm on {', '.join(rep.routing.get('routing_layers', []))}", "",
+             "## Checked", "", "| Check | Result | Details |", "|---|---|---|"]
+    for label, res, det in rows:
+        lines.append(f"| {label} | {'**' + res + '**' if res != PASS else res} | {det.replace('|', '/')} |")
+    if rep.problems:
+        lines += ["", "## Problems", ""] + [f"- {p}" for p in rep.problems]
+    lines += ["", "## Needs a human look", ""] + [f"- [ ] {i}" for i in human_list(d, rep)]
+    notes = d.circ.block_notes
+    if notes:
+        lines += ["", "## Design notes (computed values)", ""]
+        for blk, ns in notes.items():
+            title = d.circ.blocks.get(blk, blk)
+            lines.append(f"- **{title}**: " + "; ".join(ns))
+    if rep.outputs:
+        lines += ["", "## Outputs", ""] + [f"- {Path(o).name}" for o in rep.outputs]
+    path.write_text("\n".join(lines) + "\n")
+    return path

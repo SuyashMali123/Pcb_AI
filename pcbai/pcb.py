@@ -76,6 +76,7 @@ class PcbReport:
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     thermal: list = field(default_factory=list)
+    plan: dict = field(default_factory=dict)
 
 
 # ----------------------------------------------------------------------------- tools
@@ -447,6 +448,7 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
     plan_file.write_text(json.dumps(plan, indent=1), encoding="utf-8")
     extra = list((libraries or {}).values())
     rep = PcbReport(Path(plan["pcb"]))
+    rep.plan = plan
     for f in (plan["ses"],):
         Path(f).unlink(missing_ok=True)
     placed = run_kicad_side("place", plan_file, out_dir, extra)

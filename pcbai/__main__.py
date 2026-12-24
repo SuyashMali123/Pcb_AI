@@ -267,6 +267,7 @@ def _check_schematic(d, sch: Path) -> bool:
         print(f"netlist: {pr}")
     print(f"check: ERC {len(errors)} errors, {len(violations) - len(errors)} warnings; "
           f"netlist {'matches the design' if not problems else 'DIFFERS'}")
+    d.check = {"erc_errors": len(errors), "erc_warnings": len(violations) - len(errors), "netlist_ok": not problems}
     return not errors and not problems
 
 
@@ -326,6 +327,9 @@ def cmd_pcb(args: argparse.Namespace) -> int:
         print(f"problem: {pr}")
     if rep.outputs:
         print(f"outputs: {len(rep.outputs)} files in {out} (fab/ holds gerbers, drill, BOM, positions)")
+    from pcbai.review import write_review
+    review = write_review(d, rep, out / f"{name}_review.md", **getattr(d, "check", {}))
+    print(f"review: {review} (what passed, and what still needs a human look)")
     return 0 if not rep.problems else 1
 
 
