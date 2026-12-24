@@ -181,6 +181,25 @@ class Placer:
             p.x, p.y, p.rot, p.placed = x, y, 0, True
             self.obstacles.append(p.box())
 
+    def place_fiducials(self, refs: list[str], inset: float = 3.0) -> None:
+        """Three fiducials near three corners (top-left, top-right, bottom-left: not symmetric,
+        so the machine sees which way round the board is), as close to the corner as is free."""
+        corners = [(self.x0, self.y0, 1, 1), (self.x0 + self.w, self.y0, -1, 1), (self.x0, self.y0 + self.h, 1, -1)]
+        for ref, (cx, cy, sx, sy) in zip(refs, corners):
+            p = self.parts[ref]
+            best = None
+            for i in range(0, 60):
+                for j in range(0, 60):
+                    d = math.hypot(i, j)
+                    if best is not None and d >= best[0]:
+                        continue
+                    x, y = cx + sx * (inset + i * 0.5), cy + sy * (inset + j * 0.5)
+                    box = p.box(x, y, 0)
+                    if self.free((box[0] - 0.5, box[1] - 0.5, box[2] + 0.5, box[3] + 0.5)):
+                        best = (d, x, y)
+            if best:
+                self.commit(p, best[1], best[2], 0)
+
     def place_edge(self, ref: str, side: str = "top", along: float = 0.5) -> None:
         p = self.parts[ref]
         m = p.edge_marker()
@@ -1270,6 +1289,10 @@ def place(plan: dict) -> None:
         pl.place_holes(holes, float(plan["board"].get("hole_inset", 3.5)))
     for i, ref in enumerate(plan.get("edge_parts", [])):
         pl.place_edge(ref, plan.get("edge_side", {}).get(ref, "top"), 0.5)
+    fids = [r for r in parts if r.startswith("FID")]
+    if fids:
+        pl.place_fiducials(fids)
+    holes = holes + [r for r in fids if parts[r].placed]
     blocks: dict[str, list[str]] = {}
     for ref, p in parts.items():
         if ref not in holes:
@@ -1393,9 +1416,14 @@ def tidy_silk(board, plan: dict) -> None:
     for fp in sorted(board.GetFootprints(), key=lambda f: -len(f.Pads())):
         fp.Value().SetVisible(False)
         ref = fp.Reference()
+        if fp.GetReference().startswith("TP"):     # a test point is labelled with its net
+            ref.SetVisible(False)
+            ref = fp.Value()
+            ref.SetLayer(pcbnew.F_SilkS)
+            ref.SetVisible(True)
         ref.SetTextSize(pcbnew.VECTOR2I(size, size))
         ref.SetTextThickness(thick)
-        if "MountingHole" in str(fp.GetFPID().GetLibItemName()):
+        if "MountingHole" in str(fp.GetFPID().GetLibItemName()) or fp.GetReference().startswith("FID"):
             ref.SetVisible(False)
             continue
         cy = fp.GetCourtyard(pcbnew.F_CrtYd)

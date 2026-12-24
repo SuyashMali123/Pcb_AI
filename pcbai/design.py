@@ -691,6 +691,33 @@ def mounting_holes(d: Design) -> None:
         d.circ.add("H", "Mechanical:MountingHole", "MountingHole", fp, "mech")
 
 
+FINE_PITCH = re.compile(r"QFN|QFP|DFN|BGA|_P0\.[3-6]\d*mm", re.I)
+FIDUCIAL_FP = "Fiducial:Fiducial_1mm_Mask2mm"
+TEST_POINT_FP = "TestPoint:TestPoint_Pad_D1.5mm"
+
+
+def assembly_aids(d: Design) -> None:
+    """Test points on every supply rail and ground (power-up checks, bring-up, production test),
+    and three fiducials for pick-and-place when a fine-pitch part is on the board. Off with
+    board.test_points: false / board.fiducials: false."""
+    board = d.spec.get("board", {})
+    circ = d.circ
+    if board.get("test_points", True):
+        rails = [n for n in circ.nets if n in d.rails or n in ("VBUS",)]
+        gnd = "GND" if "GND" in circ.nets else None
+        nets = sorted(set(rails), key=lambda n: -d.rails.get(n, 5.0)) + ([gnd] if gnd else [])
+        if nets:
+            circ.blocks.setdefault("test", "Test points")
+        for net in nets:
+            tp = circ.add("TP", "Connector:TestPoint", net, TEST_POINT_FP, "test")
+            circ.connect(net, (tp, "1"))
+    fine = any(FINE_PITCH.search(p.footprint or "") for p in circ.parts.values())
+    if board.get("fiducials", fine):
+        circ.blocks.setdefault("mech", "Mounting holes")
+        for _ in range(3):
+            circ.add("FID", "Mechanical:Fiducial", "Fiducial", FIDUCIAL_FP, "mech")
+
+
 # ------------------------------------------------------------------------ builder
 
 def load_spec(path: Path) -> dict:
@@ -749,6 +776,7 @@ def build_circuit(spec: dict, extra_libs: list[Path] | None = None) -> Design:
         net, pins = con["net"], con["pins"]
         circ.connect(net, *[tuple(p.split(".", 1)) for p in pins])
     mounting_holes(d)
+    assembly_aids(d)
     if d.mcu:  # unused MCU pins: no-connect flags
         sym = circ.lib().get(circ.parts[d.mcu].lib_id)
         for p in sym.pins:

@@ -100,6 +100,13 @@ def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list
         out.append(("Placement: " + ", ".join(kinds), WARN if bad else PASS,
                     f"{len(lay)} distances within limits" if not bad else
                     "; ".join(f"{i['ref']} {i['dist_mm']} mm from {i['target']} (max {i['limit_mm']})" for i in bad)))
+    tps = [p for p in d.circ.parts.values() if p.ref.startswith("TP")]
+    fids = [p for p in d.circ.parts.values() if p.ref.startswith("FID")]
+    fine = any(re.search(r"QFN|QFP|DFN|BGA|_P0\.[3-6]\d*mm", p.footprint or "", re.I) for p in d.circ.parts.values())
+    out.append(("Assembly and test: rail test points, fiducials",
+                PASS if tps and (fids or not fine) else WARN,
+                (f"test points on {', '.join(p.value for p in tps)}" if tps else "no test points")
+                + (f"; {len(fids)} fiducials" if fids else "; no fiducials (fine-pitch parts present)" if fine else "")))
     missing = _supply_pins_without_cap(d)
     out.append(("Decoupling: a capacitor on every IC supply", WARN if missing else PASS,
                 "every IC supply rail has one in its block" if not missing else "; ".join(missing)))
@@ -132,7 +139,7 @@ def human_list(d, rep) -> list[str]:
         "(or estimates where marked)",
         "BOM: availability, voltage ratings and dielectric of the capacitors, alternates",
         "Silkscreen: polarity, pin 1, connector labels, board name and revision",
-        "Test and programming access (debug header orientation, test points on rails)",
+        "Test and programming access (debug header orientation, test points reachable by probes or a fixture)",
     ]
     if plan.get("diff_pairs"):
         std.insert(3, "Stackup with the fab: the pair geometry assumes "

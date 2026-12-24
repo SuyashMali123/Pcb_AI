@@ -275,6 +275,10 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   its capacitors) so the pair need not cross. Where it must (fixed pinouts on both ends), the
   pair router makes a via crossover at whichever end has room: a via beside the line, the
   bottom layer under the partner, a via beside the pin (none for a through-hole pin);
+- **assembly and test**: a 1.5 mm test pad on every supply rail and ground, labelled on the
+  silkscreen with its net (bring-up, production test), and three fiducials near three corners
+  (not symmetric) whenever a fine-pitch part (QFN, QFP, 0.5 mm pitch) is on the board, for the
+  pick-and-place camera; `board.test_points: false` / `board.fiducials: false` turn them off;
 - **repair router**: connections the autorouter leaves open are finished by an A* router on the
   outer layers (0.1 mm grid, 0/45/90 degrees, vias between layers, fab clearance to all other
   copper, keepouts and the edge), and reported. A connection that is boxed in gets rip-up and
