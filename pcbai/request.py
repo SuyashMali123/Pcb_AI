@@ -23,10 +23,12 @@ from dataclasses import dataclass, field
 
 from pcbai.kicadlib import find_symbol
 from pcbai.pcb import MAX_LAYERS, STACKUPS
+from pcbai.thermal import estimate_rail_current, ldo_ok
 
 DEFAULT_USB_C = "USB4105-GF-A"      # GCT, footprint in KiCad's library
 DEFAULT_BUCK = "TPS62130"           # the buck with a recipe in design.py
 DEFAULT_LDO = "AP2112K-3.3"         # 600 mA, SOT-23-5, VIN/EN/VOUT
+LDO_FOOTPRINT = "Package_TO_SOT_SMD:SOT-23-5"
 NOT_PARTS = {"USB2", "USB3", "I2C", "I3C", "SPI", "UART", "SWD", "JTAG", "M2", "M3", "M4", "M25", "IPC2221",
              "FR4", "ENIG", "HASL", "RS485", "RS232", "CAN", "LIN", "0402", "0603", "0805", "1206", "JLCPCB",
              "QFN", "TSSOP", "SOIC", "LQFP", "BGA", "IEC61000", "ESD", "TC2030", "USBC", "3V3", "5V0", "1V8"}
@@ -188,13 +190,16 @@ def parse_request(text: str, name: str | None = None) -> Request:
             reg["role"] = f"{r['voltage']:g} V {reg['role']}"
             continue
         if input_desc and r["voltage"] < 5:
-            amps = r.get("current_a") or 0.3
-            if amps > 0.5 or r["voltage"] != 3.3:
-                e = add("U", DEFAULT_BUCK, f"{r['voltage']:g} V buck")
-            else:
+            amps = r.get("current_a") or estimate_rail_current({"parts": parts})
+            how = f"{amps:g} A" if r.get("current_a") else f"~{amps:g} A estimated from the loads"
+            # an LDO only where it stays cool: its loss (Vin - Vout) x I heats a small package fast
+            if r["voltage"] == 3.3 and amps <= 0.6 and ldo_ok(5.0, 3.3, amps, LDO_FOOTPRINT, board["layers"]):
                 e = add("U", DEFAULT_LDO, f"{r['voltage']:g} V LDO")
-            req.notes.append(f"{e['ref']}: no regulator named for {r['name']}; chose {e['mpn']} "
-                             f"({'buck' if 'buck' in e['role'] else 'LDO'}, {amps:g} A)")
+                why = "LDO: cool enough at this current"
+            else:
+                e = add("U", DEFAULT_BUCK, f"{r['voltage']:g} V buck")
+                why = "buck: an LDO would run too hot" if r["voltage"] == 3.3 and amps <= 0.6 else "buck"
+            req.notes.append(f"{e['ref']}: no regulator named for {r['name']}; chose {e['mpn']} ({why}, {how})")
     spec["power"] = power
     spec["parts"] = parts
 

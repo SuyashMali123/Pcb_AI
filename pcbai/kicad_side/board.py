@@ -565,6 +565,63 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             courtyards=courtyards)
         pair_report = diffpair.route_pairs(ctx, plan["diff_pairs"])
 
+    # thermal: a part's thermal pad (exposed pad, power tab) connects solidly to the planes and,
+    # when the footprint has no vias of its own, gets a grid of thermal vias; the pads of the
+    # regulators on plane nets connect solidly too (no thermal-relief spokes in the heat path)
+    thermal_vias, thermal_pads = 0, []
+    hot = set(plan.get("hot_parts", []))
+    tvd, tvdr = max(rules["min_via"], 0.5), max(rules["min_drill"], 0.25)
+    pitch = max(1.0, tvd + 0.5)
+    for fp in board.GetFootprints():
+        fpads = [q for q in fp.Pads() if q.GetAttribute() in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN)]
+        ref = fp.GetReference()
+        if ref in hot:
+            for q in fpads:
+                if q.GetNetname() in plane_nets:
+                    q.SetLocalZoneConnection(pcbnew.ZONE_CONNECTION_FULL)
+        if len(fpads) < 3:
+            continue
+        sizes_mm2 = sorted(mm(q.GetSize().x) * mm(q.GetSize().y) for q in fpads)
+        med = sizes_mm2[len(sizes_mm2) // 2]
+        big = max(fpads, key=lambda q: mm(q.GetSize().x) * mm(q.GetSize().y))
+        area = mm(big.GetSize().x) * mm(big.GetSize().y)
+        if area < max(1.0, 3 * med) or big.GetNetname() not in plane_nets:
+            continue
+        key = f"{ref}-{big.GetNumber()}"
+        big.SetLocalZoneConnection(pcbnew.ZONE_CONNECTION_FULL)
+        bb = _bbox_mm(big)
+        own = [q for q in fp.Pads() if q.GetAttribute() == pcbnew.PAD_ATTRIB_PTH and q.GetNetname() == big.GetNetname()
+               and bb[0] <= mm(q.GetPosition().x) <= bb[2] and bb[1] <= mm(q.GetPosition().y) <= bb[3]]
+        thermal_pads.append(key)
+        if own:                      # the footprint's thermal-via variant: already there
+            pre_done.add(key)
+            continue
+        nxv = max(1, int((bb[2] - bb[0] - tvd) / pitch + 1e-6) + 1)      # vias fully inside the pad
+        nyv = max(1, int((bb[3] - bb[1] - tvd) / pitch + 1e-6) + 1)
+        cx, cy = (bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2
+        placed = 0
+        for i in range(nxv):
+            for j in range(nyv):
+                vx, vy = cx + (i - (nxv - 1) / 2) * pitch, cy + (j - (nyv - 1) / 2) * pitch
+                if not big.HitTest(pcbnew.VECTOR2I(MM(vx), MM(vy)), 0):
+                    continue
+                if any(math.hypot(vx - ax, vy - ay) < tvd / 2 + ar + clr for ax, ay, ar, _n in vias):
+                    continue
+                v = pcbnew.PCB_VIA(board)
+                v.SetPosition(pcbnew.VECTOR2I(MM(vx), MM(vy)))
+                v.SetWidth(MM(tvd))
+                v.SetDrill(MM(tvdr))
+                v.SetNet(nets[big.GetNetname()])
+                v.SetLocked(True)
+                board.Add(v)
+                vias.append((vx, vy, tvd / 2, big.GetNetname()))
+                made.append({"net": big.GetNetname(), "a": [vx, vy], "b": [vx, vy], "w": 0, "via": [tvd, tvdr],
+                             "pad": key, "thermal": True})
+                placed += 1
+        thermal_vias += placed
+        if placed:
+            pre_done.add(key)
+
     # escape stubs: pads boxed in by their footprint's keepout get a short track straight out of it
     stub_end: dict[int, tuple[float, float]] = {}
     for fp in board.GetFootprints():
@@ -745,7 +802,7 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             near = min(cands, key=lambda m: math.hypot(m["a"][0] - px, m["a"][1] - py))
             pairs.append([net, pin, near["pad"]])
     return {"fanout_vias": done, "fanout_failed": [f[1] for f in failed], "route_pairs": pairs,
-            "diff_pairs": pair_report}
+            "diff_pairs": pair_report, "thermal_vias": thermal_vias, "thermal_pads": thermal_pads}
 
 
 def edge_frame(board, plan: dict) -> None:
@@ -1051,6 +1108,16 @@ def reapply_fanout(board, plan: dict) -> None:
         b = (MM(it["b"][0]), MM(it["b"][1]))
         if ("t", min(a, b), max(a, b)) in have and ("via" not in it or ("v", b[0], b[1]) in have):
             continue   # the router kept it
+        if it.get("thermal"):        # a thermal via on its own
+            if ("v", b[0], b[1]) not in have:
+                v = pcbnew.PCB_VIA(board)
+                v.SetPosition(pcbnew.VECTOR2I(b[0], b[1]))
+                v.SetWidth(MM(it["via"][0]))
+                v.SetDrill(MM(it["via"][1]))
+                v.SetNet(nets[it["net"]])
+                v.SetLocked(True)
+                board.Add(v)
+            continue
         t = pcbnew.PCB_TRACK(board)
         t.SetStart(pcbnew.VECTOR2I(MM(it["a"][0]), MM(it["a"][1])))
         t.SetEnd(pcbnew.VECTOR2I(MM(it["b"][0]), MM(it["b"][1])))

@@ -222,6 +222,12 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   length-matched with 45-degree bumps on the shorter track (example: 12.7 mm coupled, skew
   0.96 mm, guideline 1.25 mm). On 2 layers the impedance cannot be controlled (1.5 mm to the
   plane) and the report says so. What does not fit is rolled back and left to the autorouter;
+- **thermal**: each regulator's loss (LDO (Vin - Vout) x I, buck from its efficiency) and its
+  junction temperature from a typical theta_JA for the package (x1.4 on 2 layers), at the rail
+  current from the spec or one estimated from the loads; over 100 C is a warning, over 125 C an
+  error. Thermal pads (exposed pads, power tabs) on a plane net connect solidly to the planes and
+  get a grid of thermal vias when the footprint has none; regulator pads on plane nets connect
+  solidly too. `pcbai spec` picks an LDO only where it stays below 100 C, else the buck;
 - **plane fan-out**: every SMD pad on a plane net gets a short track and via; pads inside a
   footprint keep-out (e.g. the SHT4x) first get an escape stub; where no via fits, a short hop to
   the nearest same-net pad or via;
@@ -254,8 +260,8 @@ on dense boards (BGA, DDR, many fine-pitch parts), which the rules here do not y
 Freerouting runs locally with its analytics switched off (`-da`) and Java's network blocked, so the
 design does not leave the machine. `--passes N` sets its pass limit, `--no-outputs` stops after DRC.
 
-What it does not do yet: thermal vias and copper-area checks for regulators, ground stitching
-and return-path checks, pairs other than USB D+/D-, impedance for inner-layer (stripline) routing, copper pours on the outer layers, or any placement judgement the
+What it does not do yet: thermal simulation (the temperatures are estimates; use the datasheet's
+theta_JA where it matters), ground stitching and return-path checks, pairs other than USB D+/D-, impedance for inner-layer (stripline) routing, copper pours on the outer layers, or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools

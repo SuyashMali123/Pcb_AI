@@ -306,6 +306,12 @@ def cmd_pcb(args: argparse.Namespace) -> int:
     print(f"wrote {rep.pcb}")
     print(f"routing: {r.get('tracks', 0)} tracks, {r.get('vias', 0)} vias "
           f"({r.get('fanout_vias', 0)} plane fan-out), {r.get('length_mm', 0)} mm of track")
+    for h in rep.thermal:
+        print(f"thermal: {h.line()}")
+    for dp in r.get("diff_pairs", []):
+        if dp.get("ok"):
+            print(f"pair {dp['p']}/{dp['n']}: {dp['width']} mm / {dp['gap']} mm gap, {dp['coupled_mm']} mm coupled, "
+                  f"skew {dp['skew_mm']} mm")
     for key in ("violations", "unconnected", "parity", "footprint_internal"):
         s_ = rep.drc.get(key, {})
         print(f"DRC {key}: {s_.get('errors', 0)} errors, {s_.get('warnings', 0)} warnings "

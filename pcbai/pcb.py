@@ -75,6 +75,7 @@ class PcbReport:
     outputs: list[Path] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    thermal: list = field(default_factory=list)
 
 
 # ----------------------------------------------------------------------------- tools
@@ -464,6 +465,21 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
         if not pair["controlled"] and any(blocks.get(r, "").startswith("mcu") for r in dp.get("chain", [])):
             rep.warnings.append(f"{dp['p']}/{dp['n']}: impedance not controlled ({pair['dielectric_mm']} mm to the "
                                 "ground plane on this stack-up); fine for USB full speed, not for high speed")
+    # thermal: regulator losses -> junction temperature; thermal pads and vias from the board
+    from pcbai.thermal import regulator_heat
+    ambient = float(d.spec.get("board", {}).get("ambient_c", 40.0))
+    rep.thermal = regulator_heat(d, int(plan["board"]["layers"]), ambient)
+    rep.routing["thermal_vias"] = placed.get("thermal_vias", 0)
+    rep.routing["thermal_pads"] = placed.get("thermal_pads", [])
+    for h in rep.thermal:
+        if h.verdict == "error":
+            rep.problems.append(f"thermal: {h.line()} (use a buck, a bigger package or less current)")
+        elif h.verdict == "warning":
+            rep.warnings.append(f"thermal: {h.line()}")
+    if rep.routing["thermal_vias"]:
+        rep.warnings.append(f"thermal: {rep.routing['thermal_vias']} vias in exposed pads "
+                            f"({', '.join(rep.routing['thermal_pads'])}); order them tented or plugged "
+                            "so solder does not wick into them")
     keep: dict[str, set[str]] = {}
     for net, a, b in placed.get("route_pairs", []):
         keep.setdefault(net, set()).update({a, b})
@@ -485,7 +501,8 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
             shutil.copyfile(placed_pcb, rep.pcb)
         log = route(dsn, Path(plan["ses"]), passes=passes)
         (out_dir / f"{name}_freerouting.log").write_text(log, encoding="utf-8")
-        rep.routing = {k: rep.routing[k] for k in ("fanout_vias", "diff_pairs") if k in rep.routing}
+        rep.routing = {k: rep.routing[k] for k in ("fanout_vias", "diff_pairs", "thermal_vias", "thermal_pads")
+                       if k in rep.routing}
         rep.routing.update(run_kicad_side("import", plan_file, out_dir, extra))
         rep.routing["routing_layers"] = [l for l in copper_layers(plan["board"]["layers"])
                                          if l not in unused and l not in plan["planes"] or l in ("F.Cu", "B.Cu")]
