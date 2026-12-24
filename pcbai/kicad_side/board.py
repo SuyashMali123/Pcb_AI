@@ -480,6 +480,7 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
         segs.append((ax, ay, bx, by, tw / 2))
         segs_n.append((ax, ay, bx, by, tw / 2, net))
         joins.append({"net": net, "a": [ax, ay], "b": [bx, by], "w": tw})
+        return t
 
     def path_clear(net: str, pts, widths) -> bool:
         for (ax, ay), (bx, by), tw in zip(pts, pts[1:], widths):
@@ -490,6 +491,9 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
                     return False
             for a_, b_, c_, d_, hw, n_ in segs_n:
                 if n_ != net and _seg_seg_dist(ax, ay, bx, by, a_, b_, c_, d_) < hw + tw / 2 + clr:
+                    return False
+            for vx, vy, vr, n_ in vias:
+                if n_ != net and _seg_point_dist(ax, ay, bx, by, vx, vy) < vr + tw / 2 + clr:
                     return False
         return True
 
@@ -547,6 +551,20 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             for (ax, ay), (bx, by), tw in zip(pts, pts[1:], widths):
                 add_track(net, ax, ay, bx, by, tw)
 
+    # differential pairs next, before any via can land in their way
+    pre_done: set[str] = set()
+    pair_report: list = []
+    if plan.get("diff_pairs"):
+        import types
+        import diffpair
+        ctx = types.SimpleNamespace(
+            board=board, nets=nets, pads=pads, rules=rules, clr=clr, segs=segs, segs_n=segs_n, vias=vias,
+            made=made, joins=joins, add_track=add_track, path_clear=path_clear, in_rule_area=in_rule_area,
+            pre_done=pre_done, keep=_KEEP, x0=x0, y0=y0, w=w, h=h, edge=edge, bx0=x0 + edge, by0=y0 + edge,
+            bx1=x0 + w - edge, by1=y0 + h - edge, track_areas=[_bbox_mm(z.Outline()) for z in areas["t"]],
+            courtyards=courtyards)
+        pair_report = diffpair.route_pairs(ctx, plan["diff_pairs"])
+
     # escape stubs: pads boxed in by their footprint's keepout get a short track straight out of it
     stub_end: dict[int, tuple[float, float]] = {}
     for fp in board.GetFootprints():
@@ -583,6 +601,8 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
     for pad, fp, pb in pads:
         net = pad.GetNetname()
         if net not in plane_nets or pad.GetAttribute() not in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN):
+            continue
+        if f"{fp.GetReference()}-{pad.GetNumber()}" in pre_done:
             continue
         if not pad.IsOnLayer(pcbnew.F_Cu):
             continue
@@ -724,7 +744,8 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
         if cands:
             near = min(cands, key=lambda m: math.hypot(m["a"][0] - px, m["a"][1] - py))
             pairs.append([net, pin, near["pad"]])
-    return {"fanout_vias": done, "fanout_failed": [f[1] for f in failed], "route_pairs": pairs}
+    return {"fanout_vias": done, "fanout_failed": [f[1] for f in failed], "route_pairs": pairs,
+            "diff_pairs": pair_report}
 
 
 def edge_frame(board, plan: dict) -> None:
@@ -997,7 +1018,7 @@ def place(plan: dict) -> None:
             board.SetLayerType(layer, pcbnew.LT_POWER)
         add_zone(board, layer, nets[net], plan, priority=0)
     fan = fanout(board, plan, nets, set(plan.get("planes", {}).values()) - {None}) \
-        if plan.get("planes") or plan.get("critical_nets") else {}
+        if plan.get("planes") or plan.get("critical_nets") or plan.get("diff_pairs") else {}
     out = plan["pcb"]
     board.BuildConnectivity()
     pcbnew.SaveBoard(out, board)

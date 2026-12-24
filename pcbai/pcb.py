@@ -174,16 +174,27 @@ def set_routing_layers(dsn: Path, unused: list[str], drop_planes: bool = False) 
     dsn.write_text(text, encoding="utf-8")
 
 
-def route(dsn: Path, ses: Path, passes: int = 40, timeout_s: int = 1800) -> str:
+def route(dsn: Path, ses: Path, passes: int = 40, timeout_s: int = 300, tries: int = 3) -> str:
     """Freerouting 1.9, headless; analytics off and Java's network blocked (a dead proxy), so
-    nothing about the design leaves the machine. It stops when done or after `passes`."""
+    nothing about the design leaves the machine. It stops when done or after `passes`.
+    Freerouting 1.9 now and then dies in its own window code while loading and then hangs:
+    such a run is killed after `timeout_s` and started again."""
     jar = freerouting_jar()
     cmd = ["java", *NO_NETWORK, "-jar", str(jar), "-de", str(dsn.resolve()), "-do", str(ses.resolve()),
            "-mp", str(passes), "-dct", "0", "-da"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=dsn.parent)
-    if not ses.exists():
-        raise PcbError(f"Freerouting produced no session file:\n{(proc.stdout + proc.stderr)[-3000:]}")
-    return proc.stdout + proc.stderr
+    log = ""
+    for _attempt in range(tries):
+        ses.unlink(missing_ok=True)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=dsn.parent)
+            log = proc.stdout + proc.stderr
+        except subprocess.TimeoutExpired as e:
+            out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            log = out + f"\n[pcbai] Freerouting killed after {timeout_s} s\n"
+            continue
+        if ses.exists():
+            return log
+    raise PcbError(f"Freerouting produced no session file after {tries} tries:\n{log[-3000:]}")
 
 
 # ----------------------------------------------------------------------------- plan
@@ -210,6 +221,39 @@ def power_track_width(amps: float, rise_c: float = 10.0, oz: float = 1.0) -> flo
     area_mil2 = (amps / (0.048 * rise_c ** 0.44)) ** (1 / 0.725)
     width_mm = area_mil2 / (1.378 * oz) * 0.0254
     return round(min(1.0, max(0.3, math.ceil(width_mm / 0.05 - 1e-9) * 0.05)), 2)
+
+
+# dielectric between the top layer and the first plane (mm) and its permittivity, by layer count:
+# JLCPCB's standard 1.6 mm stack-ups (JLC04161H-7628: 0.21 mm 7628 prepreg). Set
+# board.dielectric_mm / board.er in the spec for another fab.
+DIELECTRIC = {2: (1.5, 4.5), 4: (0.21, 4.4), 6: (0.21, 4.4), 8: (0.21, 4.4), 10: (0.21, 4.4)}
+
+
+USB_SKEW_MAX = 1.25     # mm; common USB 2.0 high-speed intra-pair guideline (50 mil)
+
+
+def microstrip_z0(w: float, h: float, er: float, t: float = 0.035) -> float:
+    """IPC-2141 surface microstrip impedance (ohm); valid for 0.1 < w/h < 2."""
+    return 87.0 / math.sqrt(er + 1.41) * math.log(5.98 * h / (0.8 * w + t))
+
+
+def diff_impedance(w: float, gap: float, h: float, er: float, t: float = 0.035) -> float:
+    """IPC-2141 edge-coupled surface microstrip differential impedance (ohm)."""
+    return 2 * microstrip_z0(w, h, er, t) * (1 - 0.48 * math.exp(-0.96 * gap / h))
+
+
+def diff_pair_geometry(z: float, h: float, er: float, gap: float, wmin: float, wmax: float = 0.6):
+    """Track width (rounded to 0.01 mm) for impedance `z` at `gap`; None if out of reach."""
+    if diff_impedance(wmax, gap, h, er) > z or diff_impedance(wmin, gap, h, er) < z:
+        return None
+    lo, hi = wmin, wmax
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if diff_impedance(mid, gap, h, er) > z:
+            lo = mid
+        else:
+            hi = mid
+    return round((lo + hi) / 2, 2)
 
 
 def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | None = None,
@@ -241,8 +285,19 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
     target = power_track_width(amps)
     classes = {"Power": {"track": min(target, 0.4), "track_target": target, "clearance": fab["clearance"],
                          "nets": power_nets}}
+    diff_pairs = []
     if "USB_D+" in circ.nets:
-        classes["USB"] = {"track": 0.2, "diff_gap": 0.15, "clearance": fab["clearance"],
+        h, er = DIELECTRIC.get(layers, (1.5, 4.5))
+        h, er = float(board.get("dielectric_mm", h)), float(board.get("er", er))
+        gap = round(fab["clearance"] + 0.05, 2)       # coupled, and clear of the checks' safety margin
+        w = diff_pair_geometry(90.0, h, er, gap, fab["min_track"]) if h <= 0.5 else None
+        pair = {"p": kn["USB_D+"], "n": kn["USB_D-"], "z_target": 90.0, "gap": gap,
+                "w": w if w else 0.2, "controlled": bool(w)}
+        if w:
+            pair["z"] = round(diff_impedance(w, gap, h, er), 1)
+        pair["dielectric_mm"], pair["er"] = h, er
+        diff_pairs.append(pair)
+        classes["USB"] = {"track": pair["w"], "diff_gap": gap, "clearance": fab["clearance"],
                           "nets": [kn["USB_D+"], kn["USB_D-"]]}
     # planes from the stack-up: on 2 layers the bottom is poured with GND (reached by vias) and the
     # top is poured after routing; on 4+ the inner GND/PWR layers are solid planes
@@ -280,6 +335,7 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
                                 if r == "SIG" and l not in ("F.Cu", "B.Cu")],
         "gnd_net": kn.get("GND", "GND"),
         "critical_nets": sorted(kn[n] for n in circ.nets if n.startswith("SW_")),
+        "diff_pairs": diff_pairs,
         "edge_parts": list(constraints.get("connectors_on_edge", []) or []),
         "hot_parts": hot,
         "thermal_sensitive": sensitive,
@@ -393,6 +449,21 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
     if placed.get("fanout_failed"):
         rep.warnings.append("no room for a plane via at " + ", ".join(placed["fanout_failed"]) +
                             "; routed to the nearest pad of the same net instead")
+    for dp in placed.get("diff_pairs", []):
+        rep.routing.setdefault("diff_pairs", []).append(dp)
+        pair = next(p for p in plan["diff_pairs"] if p["p"] == dp["p"])
+        if not dp.get("ok") and dp.get("reason", "").startswith("fewer than two parts"):
+            continue        # e.g. USB-C used for power only: D+/D- just join at the connector
+        if not dp.get("ok"):
+            rep.warnings.append(f"{dp['p']}/{dp['n']} not routed as a coupled pair ({dp.get('reason')}); "
+                                "left to the autorouter")
+        elif abs(dp.get("skew_mm", 0)) > USB_SKEW_MAX:
+            rep.warnings.append(f"{dp['p']}/{dp['n']}: length skew {dp['skew_mm']} mm after matching "
+                                f"(guideline {USB_SKEW_MAX} mm)")
+        blocks = {q["ref"]: q["block"] for q in plan["parts"]}
+        if not pair["controlled"] and any(blocks.get(r, "").startswith("mcu") for r in dp.get("chain", [])):
+            rep.warnings.append(f"{dp['p']}/{dp['n']}: impedance not controlled ({pair['dielectric_mm']} mm to the "
+                                "ground plane on this stack-up); fine for USB full speed, not for high speed")
     keep: dict[str, set[str]] = {}
     for net, a, b in placed.get("route_pairs", []):
         keep.setdefault(net, set()).update({a, b})
@@ -414,7 +485,7 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
             shutil.copyfile(placed_pcb, rep.pcb)
         log = route(dsn, Path(plan["ses"]), passes=passes)
         (out_dir / f"{name}_freerouting.log").write_text(log, encoding="utf-8")
-        rep.routing = {"fanout_vias": rep.routing.get("fanout_vias", 0)}
+        rep.routing = {k: rep.routing[k] for k in ("fanout_vias", "diff_pairs") if k in rep.routing}
         rep.routing.update(run_kicad_side("import", plan_file, out_dir, extra))
         rep.routing["routing_layers"] = [l for l in copper_layers(plan["board"]["layers"])
                                          if l not in unused and l not in plan["planes"] or l in ("F.Cu", "B.Cu")]
@@ -429,7 +500,10 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
         if s["warnings"]:
             rep.warnings.append(f"DRC {key}: {s['warnings']} warnings ({', '.join(t for t in s['types'] if t.startswith('warning'))})")
     usb = plan["rules"]["classes"].get("USB", {}).get("nets")
-    if usb and usb[0] in rep.routing.get("net_length", {}):
+    routed_pair = any(dp.get("ok") for dp in rep.routing.get("diff_pairs", []))
+    if routed_pair:
+        rep.routing["usb_mismatch_mm"] = abs(next(dp for dp in rep.routing["diff_pairs"] if dp.get("ok"))["skew_mm"])
+    elif usb and usb[0] in rep.routing.get("net_length", {}):
         lp, ln = rep.routing["net_length"][usb[0]], rep.routing["net_length"].get(usb[1], 0)
         rep.routing["usb_mismatch_mm"] = round(abs(lp - ln), 2)
         # full speed (12 Mbit/s): a few mm do not matter; high speed would need < ~1.5 mm

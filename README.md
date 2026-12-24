@@ -214,6 +214,14 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   the nearest ground pin), clusters placed by connection length, sensors kept away from regulators;
 - **critical paths first**: a buck's switch node is drawn as a short direct track from the IC's
   SW pins to the inductor before anything else, so no via can end up in its way;
+- **differential pairs** (USB D+/D-), next: width and gap for 90 ohm from the stack-up
+  (IPC-2141 edge-coupled microstrip; 0.29 mm / 0.2 mm on JLCPCB 4-layer), the USB-C pins joined
+  with the breakout that balances the two lengths, the ESD array passed straight under (its VBUS
+  and GND pins between the lines get their vias first), then the two tracks coupled at a constant
+  gap with 45-degree corners, kept 1.2 mm off other parts' pins so they can still escape, and
+  length-matched with 45-degree bumps on the shorter track (example: 12.7 mm coupled, skew
+  0.96 mm, guideline 1.25 mm). On 2 layers the impedance cannot be controlled (1.5 mm to the
+  plane) and the report says so. What does not fit is rolled back and left to the autorouter;
 - **plane fan-out**: every SMD pad on a plane net gets a short track and via; pads inside a
   footprint keep-out (e.g. the SHT4x) first get an escape stub; where no via fits, a short hop to
   the nearest same-net pad or via;
@@ -246,8 +254,8 @@ on dense boards (BGA, DDR, many fine-pitch parts), which the rules here do not y
 Freerouting runs locally with its analytics switched off (`-da`) and Java's network blocked, so the
 design does not leave the machine. `--passes N` sets its pass limit, `--no-outputs` stops after DRC.
 
-What it does not do yet: length matching (USB full speed tolerates the few mm it gets), impedance
-control beyond the class widths, copper pours on the outer layers, or any placement judgement the
+What it does not do yet: thermal vias and copper-area checks for regulators, ground stitching
+and return-path checks, pairs other than USB D+/D-, impedance for inner-layer (stripline) routing, copper pours on the outer layers, or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools

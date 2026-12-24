@@ -77,6 +77,31 @@ class TestStackups(unittest.TestCase):
         self.assertNotIn("(plane", t)
 
 
+class TestDiffPair(unittest.TestCase):
+    def test_impedance(self):
+        from pcbai.pcb import diff_impedance, diff_pair_geometry
+        w = diff_pair_geometry(90.0, 0.21, 4.4, 0.2, 0.09)       # JLCPCB 4-layer, 7628 prepreg
+        self.assertAlmostEqual(w, 0.29, places=2)
+        self.assertAlmostEqual(diff_impedance(w, 0.2, 0.21, 4.4), 90.0, delta=1.0)
+        self.assertIsNone(diff_pair_geometry(90.0, 1.5, 4.5, 0.2, 0.09))   # 2 layers: out of reach
+
+    def test_geometry(self):
+        import math
+        from pcbai.kicad_side.diffpair import GAIN, _bumps, _clean, _length, _offset
+        left = _offset([(0, 0), (10, 0), (10, 10)], 0.25)          # normal (-dy, dx): +x heading -> +y
+        self.assertEqual([tuple(round(v, 3) for v in q) for q in left], [(0, 0.25), (9.75, 0.25), (9.75, 10)])
+        cleaned = _clean([(0, 0), (5, 0), (5.05, 0.05), (10, 0)])
+        self.assertEqual((cleaned[0], cleaned[-1], len(cleaned)), ((0, 0), (10, 0), 3))
+        self.assertTrue(all(math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.1 for a, b in zip(cleaned, cleaned[1:])))
+        pts = _bumps((0, 0), (10, 0), 1.0, 0.7, 0.29, 0.17)
+        self.assertAlmostEqual(_length(pts) - 10, 0.7, places=6)
+        for a, b in zip(pts, pts[1:]):
+            dx, dy = abs(b[0] - a[0]), abs(b[1] - a[1])
+            self.assertTrue(dx < 1e-9 or dy < 1e-9 or abs(dx - dy) < 1e-9, (a, b))   # 0/45/90 degrees only
+        self.assertGreater(GAIN, 0.8)
+        self.assertLess(max(q[1] for q in pts), 1.01)
+
+
 class TestDrc(unittest.TestCase):
     def v(self, typ, a, b, sev="error"):
         return {"type": typ, "severity": sev, "items": [{"description": a}, {"description": b}]}
@@ -119,6 +144,11 @@ class TestBoardEndToEnd(unittest.TestCase):
         for key in ("violations", "unconnected", "parity"):
             self.assertEqual(rep.drc[key]["errors"], 0, (key, rep.drc))
         self.assertGreater(rep.routing["tracks"], 50)
+        dp = rep.routing["diff_pairs"][0]
+        self.assertTrue(dp["ok"], dp)
+        self.assertEqual(dp["chain"], ["J1", "U4", "U1"])
+        self.assertLessEqual(abs(dp["skew_mm"]), 1.25)
+        self.assertGreater(dp["coupled_mm"], 5)
 
     def test_six_layer_board_is_clean(self):
         from pcbai.design import build_circuit, load_spec
