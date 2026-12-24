@@ -292,6 +292,13 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   routed through them as one; nothing else may sit in the lane where a pair leaves an IC
   (terminations go beside it), and an IC with several pairs to a connector keeps a routing
   channel to it;
+- **pairs on other layers**: where the top layer has no room, a pair drops through a via per line
+  (in front of the IC, beyond its pins' escape zone, with a ground via within 2 mm for the return
+  current) to an inner signal layer (6+ layers: stripline) or the bottom layer, runs coupled
+  there at that layer's own width and gap, and comes back up. A through-hole connector needs no
+  vias; if the two lines' order differs between the ends, one line stays below up to its pin and
+  the other comes up through a via and crosses over it on the top layer. Length matching is
+  still done on the top layer only;
 - **assembly and test**: a 1.5 mm test pad on every supply rail and ground, labelled on the
   silkscreen with its net (bring-up, production test), and three fiducials near three corners
   (not symmetric) whenever a fine-pitch part (QFN, QFP, 0.5 mm pitch) is on the board, for the
@@ -342,11 +349,10 @@ design does not leave the machine. `--passes N` sets its pass limit, `--no-outpu
 
 What it does not do yet: thermal simulation (the temperatures are estimates; use the datasheet's
 theta_JA where it matters), EMC simulation or pre-compliance (stitching and return paths are
-rules of thumb, not a radiated-emission prediction), automatic routing of pairs on inner layers
-(the rules are there, the pair router uses the top layer), coupled routing where a pair's pins
-are too crowded (it then goes to the autorouter with a warning, as Ethernet TX/RX on a W5500
-packed next to its jack can), Ethernet PHYs other than the W5500, blind/buried vias, or any
-placement judgement the
+rules of thumb, not a radiated-emission prediction), length matching of a pair's run on an inner
+or bottom layer, coupled routing where a pair's pins are too crowded on every layer (it then goes
+to the autorouter with a warning, as Ethernet RX on a W5500 packed next to its jack can),
+Ethernet PHYs other than the W5500, blind/buried vias, or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools

@@ -68,6 +68,14 @@ class TestCut(unittest.TestCase):
         self.assertIsNone(d._cut([(0, 0), (1, 0)], 1.2, 0))
 
 
+    def test_rise_spots_move_away_from_partner(self):
+        d = _import("diffpair")
+        spots = d.PairRouter._rise_spots((0.0, 0.0), (0.0, 1.0), (1.0, 0.0), 0.45)
+        self.assertEqual(spots[0], (0.0, 0.0))                 # its own end first
+        self.assertTrue(all(y >= 0 for _x, y in spots))        # never towards the partner line
+        self.assertTrue(all(x >= 0 for x, _y in spots))        # never back towards the part
+        self.assertIn((0.0, 0.5), spots)
+
 
 class _FakePart:
     """Just enough of board.Part: two pads at +-0.48 mm along x (rot 0) or y (rot 90)."""

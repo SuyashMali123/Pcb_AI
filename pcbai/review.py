@@ -66,7 +66,9 @@ def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list
                         PASS if abs(dp["skew_mm"]) <= lim and z.get("controlled", True) else WARN,
                         f"{dp['width']} / {dp['gap']} mm, {imp}, skew {dp['skew_mm']} mm "
                         f"(was {dp.get('skew_before_mm')}, limit {lim}), {dp['coupled_mm']} mm coupled"
-                        + (f"; on stubs: {', '.join(dp['taps'])}" if dp.get("taps") else "")))
+                        + (f"; on stubs: {', '.join(dp['taps'])}" if dp.get("taps") else "")
+                        + (f"; runs on {dp['layer']} ({dp.get('vias', 0)} vias incl. ground return)"
+                           if dp.get("layer") else "")))
         elif dp.get("reason") and not dp["reason"].startswith("fewer than two parts"):
             out.append((f"Differential pair {dp.get('p')}/{dp.get('n')}", WARN, f"not coupled: {dp['reason']}"))
     if plan.get("no_plane_under"):

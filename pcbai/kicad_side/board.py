@@ -1378,9 +1378,15 @@ def remove_dangling(board) -> int:
                         or any(o is not t and o.GetNetCode() == t.GetNetCode() and o.GetLayer() == t.GetLayer()
                                and ((o.GetStart() - e).EuclideanNorm() < 2000 or (o.GetEnd() - e).EuclideanNorm() < 2000)
                                for o in tracks)
-                if anchored(t.GetStart()) != anchored(t.GetEnd()):
-                    gone.append(t)
-                    continue
+                sa, ea = anchored(t.GetStart()), anchored(t.GetEnd())
+                if sa != ea:
+                    fixed, loose = (t.GetStart(), t.GetEnd()) if sa else (t.GetEnd(), t.GetStart())
+                    # covered by the very track it hangs off (not a T onto another track's body)
+                    if any(o is not t and o.GetNetCode() == t.GetNetCode() and o.GetLayer() == t.GetLayer()
+                           and min((o.GetStart() - fixed).EuclideanNorm(), (o.GetEnd() - fixed).EuclideanNorm()) < 2000
+                           and o.HitTest(loose, 0) for o in tracks):
+                        gone.append(t)
+                        continue
             if t.IsLocked():
                 continue
             for e in (t.GetStart(), t.GetEnd()):

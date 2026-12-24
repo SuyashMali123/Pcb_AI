@@ -13,8 +13,10 @@ Runs inside KiCad's Python (imported by board.py). For each pair:
    grid search with 45-degree corners and a cost on every bend; short hops go net by net;
 5. length matching: the shorter track gets 45-degree bumps until the skew is within tolerance.
 
-Everything is on the top layer, without vias in the pair. Anything that does not fit is rolled
-back and left to the autorouter, with the reason reported.
+The top layer first, without vias in the pair. Where it has no room, the pair drops through a via
+per line (with a ground via beside them for the return current) to an inner signal layer, or the
+bottom layer, at that layer's impedance geometry. Anything that does not fit is rolled back and
+left to the autorouter, with the reason reported.
 """
 from __future__ import annotations
 
@@ -30,6 +32,8 @@ except ImportError:          # the geometry helpers are unit-tested without KiCa
     MM = None
 GRID = 0.1               # mm
 SKEW_TOL = 0.15          # mm, D+/D- length difference allowed
+ESCAPE_MM = 0.5          # mm kept free beyond an IC's pad tips for its other pins' fan-out
+RETURN_VIA_MM = 2.0      # mm: farthest a layer change's ground (return current) via may be
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
 
 
@@ -276,26 +280,36 @@ class PairRouter:
                             "pad": key})
         self.added.append(("v", v, net, xy, key))
 
-    def bottom_track(self, net, a, b, w):
-        """A B.Cu segment (crossover): other vias keep clear of it (sampled into the via list)."""
+    def lsegs(self, layer: str) -> list:
+        """Segments drawn on a layer other than F.Cu (B.Cu's list is the crossover list)."""
+        if layer == "B.Cu":
+            return self.c.bsegs
+        if not hasattr(self.c, "lsegs"):
+            self.c.lsegs = {}
+        return self.c.lsegs.setdefault(layer, [])
+
+    def bottom_track(self, net, a, b, w, layer: str = "B.Cu"):
+        """A segment below the top layer (crossover, pair on an inner or the bottom layer): vias
+        placed later keep clear of it (it is sampled into the via list, vias go through all layers)."""
         t = pcbnew.PCB_TRACK(self.c.board)
         t.SetStart(pcbnew.VECTOR2I(MM(a[0]), MM(a[1])))
         t.SetEnd(pcbnew.VECTOR2I(MM(b[0]), MM(b[1])))
         t.SetWidth(MM(w))
-        t.SetLayer(pcbnew.B_Cu)
+        t.SetLayer(self.c.board.GetLayerID(layer))
         t.SetNet(self.c.nets[net])
         t.SetLocked(True)
         self.c.board.Add(t)
         n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / 0.1))
         samples = [(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n, w / 2, net) for i in range(n + 1)]
         self.c.vias.extend(samples)
-        self.c.bsegs.append((a[0], a[1], b[0], b[1], w / 2, net))
-        entry = {"net": net, "a": list(a), "b": list(b), "w": w, "layer": "B.Cu"}
+        self.lsegs(layer).append((a[0], a[1], b[0], b[1], w / 2, net))
+        entry = {"net": net, "a": list(a), "b": list(b), "w": w, "layer": layer}
         self.c.joins.append(entry)
         self.added.append(("b", t, net, a, b, w, samples, entry))
 
-    def bottom_clear(self, net, pts, w) -> bool:
+    def bottom_clear(self, net, pts, w, layer: str = "B.Cu") -> bool:
         c = self.c
+        lid = c.board.GetLayerID(layer)
         for (ax, ay), (bx, by) in zip(pts, pts[1:]):
             for q in ((ax, ay), (bx, by)):
                 if not (c.bx0 + w / 2 <= q[0] <= c.bx1 - w / 2 and c.by0 + w / 2 <= q[1] <= c.by1 - w / 2):
@@ -304,12 +318,221 @@ class PairRouter:
                 if n_ != net and _seg_point_dist(ax, ay, bx, by, vx, vy) < vr + w / 2 + c.clr:
                     return False
             for pd, _fp, pb in c.pads:
-                if pd.GetNetname() != net and pd.IsOnLayer(pcbnew.B_Cu) and _box_seg_dist(pb, ax, ay, bx, by) < w / 2 + c.clr:
+                if pd.GetNetname() != net and pd.IsOnLayer(lid) and _box_seg_dist(pb, ax, ay, bx, by) < w / 2 + c.clr:
                     return False
-            for a_, b_, cc, d_, hw, n_ in c.bsegs:
+            for a_, b_, cc, d_, hw, n_ in self.lsegs(layer):
                 if n_ != net and _seg_seg_dist(ax, ay, bx, by, a_, b_, cc, d_) < hw + w / 2 + c.clr:
                     return False
+            n = max(1, int(math.hypot(bx - ax, by - ay) / 0.1))
+            if any(c.in_rule_area(ax + (bx - ax) * i / n, ay + (by - ay) * i / n, w / 2 + 0.02) for i in range(n + 1)):
+                return False
         return True
+
+    def l_hop(self, net, a, b, w, layer, da=None, db=None) -> bool:
+        """A short join on a lower layer: straight, L-shaped or 45 degrees, if it is clear."""
+        for pts in self.hop_candidates(a, b, da, db):
+            if self.bottom_clear(net, pts, w, layer):
+                for q0, q1 in zip(pts, pts[1:]):
+                    self.bottom_track(net, q0, q1, w, layer)
+                return True
+        return False
+
+    # ------------------------------------------------------------------ pair on another layer
+    def drop_vias(self, T, P, N, half, vd, vdr, gnd):
+        """A via for each line in front of a surface-mount terminal (pins' order kept, so the top
+        layer hops do not cross) and a ground via beside them for the return current. Returns
+        {net: via xy} or None."""
+        c = self.c
+        (dx, dy) = T["dir"]
+        px, py = -dy, dx
+        m = ((T["P"][0] + T["N"][0]) / 2, (T["P"][1] + T["N"][1]) / 2)
+        sp = 1.0 if (T["P"][0] - m[0]) * px + (T["P"][1] - m[1]) * py >= 0 else -1.0
+        # beyond the pins' escape zone: the pad tips plus room for the neighbours' fan-out
+        tip = max((mm(pd.GetBoundingBox().GetWidth()) * abs(dx) + mm(pd.GetBoundingBox().GetHeight()) * abs(dy)) / 2
+                  for pd in T["pads"])
+        for k in range(14):
+            d = tip + ESCAPE_MM + vd / 2 + 0.25 * k
+            cx, cy = m[0] + dx * d, m[1] + dy * d
+            pos = {P: (cx + sp * px * half, cy + sp * py * half), N: (cx - sp * px * half, cy - sp * py * half)}
+            mark = len(self.added)
+            ok = True
+            stage = "via"
+            for net in (P, N):
+                x, y = pos[net]
+                if not self.via_ok(x, y, vd / 2, net, None, T["w"], x, y):
+                    ok = False
+                    break
+                self.free_via(net, (x, y), vd, vdr)
+            if ok:
+                stage = "hop"
+                ok = all(self.hop(net, T[{P: "P", N: "N"}[net]], pos[net], T["w"], T["dir"], None) for net in (P, N))
+                if ok:
+                    stage = "gnd"
+            self.vdebug = getattr(self, "vdebug", [])
+            self.vdebug.append((T["ref"], round(d, 2), stage))
+            if ok and gnd:
+                # a ground via for the return current: beside the pair first, then on a ring up to
+                # RETURN_VIA_MM around it, never ahead where the lines run on the other layer
+                g_ok = False
+                for r in [half + vd + c.clr + 0.05 + e for e in (0.0, 0.2, 0.4)] + [1.5, RETURN_VIA_MM]:
+                    for k in sorted(range(16), key=lambda k: abs(abs(k - 8) - 4)):
+                        ang = math.pi * k / 8
+                        ux, uy = math.cos(ang) * dx - math.sin(ang) * dy, math.sin(ang) * dx + math.cos(ang) * dy
+                        if ux > 0.5:           # the forward sector: the pair's own lines
+                            continue
+                        x, y = cx + ux * r, cy + uy * r
+                        if self.via_ok(x, y, vd / 2, gnd, None, T["w"], x, y):
+                            self.free_via(gnd, (x, y), vd, vdr)
+                            g_ok = True
+                            break
+                    if g_ok:
+                        break
+                ok = g_ok
+            if ok:
+                return pos
+            while len(self.added) > mark:
+                self.remove(self.added.pop())
+        return None
+
+    @staticmethod
+    def _rise_spots(e, away, out, vd):
+        """Where the crossing line's via may go: at its end, or a little ahead and away from
+        the partner line (a via beside it would not keep its clearance)."""
+        spots = [e]
+        for d in (0.3, 0.5, 0.7, 0.9, 1.2):
+            for ax, ay in (away, _unit(away[0] + out[0], away[1] + out[1]), out):
+                spots.append((round(e[0] + ax * d, 3), round(e[1] + ay * d, 3)))
+        return spots
+
+    def layer_route(self, T1, T2, P, N):
+        """The top layer has no room: the pair drops through vias (one per line, a ground via
+        beside them) to an inner signal layer, or the bottom layer, runs coupled there at that
+        layer's impedance geometry, and comes back up. A through-hole terminal needs no vias; if
+        the pins' order differs between the ends, one line comes up there through a via and
+        crosses over the other on the top layer. Returns None or an error."""
+        c = self.c
+        rules = c.rules
+        vd, vdr = max(rules["min_via"], 0.45), max(rules["min_drill"], 0.2)
+        gnd = next((n for n in ("GND", "/GND") if n in c.nets), None)
+        geo = self.pair.get("layers", {}) or {}
+        order = [ln for ln in geo if ln not in ("F.Cu", "B.Cu") and geo[ln]] + (["B.Cu"] if geo.get("B.Cu") else [])
+        pth = {id(T): all(pd.GetAttribute() == pcbnew.PAD_ATTRIB_PTH for pd in T["pads"]) for T in (T1, T2)}
+        err = "no other signal layer for the pair"
+        for L in order:
+            w, g = geo[L]["w"], geo[L]["gap"]
+            off = (g + w) / 2
+            half = max(off, (vd + c.clr + 0.05) / 2)
+            mark = len(self.added)
+            vias = {}
+            for T in (T1, T2):
+                if not pth[id(T)]:
+                    vias[id(T)] = self.drop_vias(T, P, N, half, vd, vdr, gnd)
+                    if vias[id(T)] is None:
+                        err = f"no room for the vias to {L} at {T['ref']}"
+                        self.debug = {"vias": getattr(self, "vdebug", [])[-14:]}
+                        break
+            else:
+                err = self._layer_run(T1, T2, P, N, L, w, g, vias, pth, vd, vdr)
+                if err is None:
+                    self.layer = L
+                    return None
+            while len(self.added) > mark:
+                self.remove(self.added.pop())
+        return err
+
+    def _layer_run(self, T1, T2, P, N, L, w, g, vias, pth, vd, vdr):
+        c = self.c
+        off = (g + w) / 2
+
+        def centre(T):
+            v = vias.get(id(T))
+            a, b = (v[P], v[N]) if v else (T["P"], T["N"])
+            return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), a, b
+        (m1, a1p, a1n), (m2, a2p, a2n) = centre(T1), centre(T2)
+        R = g / 2 + w + c.clr + 0.02
+        err = None
+        for bend in (1.0, 6.0):
+            err = self._layer_try(T1, T2, P, N, L, w, g, m1, m2, a1p, a1n, a2p, a2n, pth, vd, vdr, R, off, bend)
+            if err is None or "corners too tight" not in err:
+                return err
+        return err
+
+    def _layer_try(self, T1, T2, P, N, L, w, g, m1, m2, a1p, a1n, a2p, a2n, pth, vd, vdr, R, off, bend):
+        path = self.grid_route(m1, m2, T1["dir"], T2["dir"], R, (P, N), layer=L, bend=bend)
+        if path is None or len(path) < 2:
+            return f"no room for the pair on {L} between {T1['ref']} and {T2['ref']}"
+        path = _clean(path)
+        stub = 2 * off + MIN_SEG           # end steps shorter than the pair is wide: the joins reach past them
+        while len(path) > 2 and math.hypot(path[1][0] - path[0][0], path[1][1] - path[0][1]) < stub:
+            path.pop(0)
+        while len(path) > 2 and math.hypot(path[-1][0] - path[-2][0], path[-1][1] - path[-2][1]) < stub:
+            path.pop()
+        path = _widen_chamfers(path, 2 * off * math.tan(math.pi / 8) + MIN_SEG + 0.02)
+
+        def side(a_p, a_n, heading):
+            v = (a_p[0] - a_n[0], a_p[1] - a_n[1])
+            return 1.0 if v[0] * -heading[1] + v[1] * heading[0] >= 0 else -1.0
+        h0 = _unit(path[1][0] - path[0][0], path[1][1] - path[0][1])
+        h1 = _unit(path[-1][0] - path[-2][0], path[-1][1] - path[-2][1])
+        s1, s2 = side(a1p, a1n, T1["dir"]), side(a2p, a2n, (-T2["dir"][0], -T2["dir"][1]))
+        swap_at = None
+        if s1 != s2:
+            swap_at = -1 if pth[id(T2)] else (0 if pth[id(T1)] else None)
+            if swap_at is None:
+                return f"the pair's order differs between {T1['ref']} and {T2['ref']} and neither end is through-hole"
+            path = _cut(path, XOVER_ROOM, swap_at)
+            if path is None:
+                return f"no room for the crossover on {L}"
+        sd = s1 if swap_at != 0 else s2
+        lines = {P: _clean(_offset(path, sd * off)), N: _clean(_offset(path, -sd * off))}
+        if len(lines[P]) != len(lines[N]):
+            path = _clean(path)
+            lines = {P: _clean(_offset(path, sd * off)), N: _clean(_offset(path, -sd * off))}
+            if len(lines[P]) != len(lines[N]):
+                r3 = lambda q: [round(q[0], 2), round(q[1], 2)]
+                self.debug = {"layer": L, "path": [r3(q) for q in path], "P": [r3(q) for q in lines[P]],
+                              "N": [r3(q) for q in lines[N]], "off": round(off, 3)}
+                return f"pair corners too tight on {L}"
+        if not all(self.bottom_clear(net, pts, w, L) for net, pts in lines.items()):
+            return f"pair tracks too close to other copper on {L}"
+        for net, pts in lines.items():
+            for q0, q1 in zip(pts, pts[1:]):
+                self.bottom_track(net, q0, q1, w, L)
+        self.layer_coupled = _length(lines[P])
+        ends = {0: (T1, a1p, a1n, h0, (-h0[0], -h0[1])), -1: (T2, a2p, a2n, h1, h1)}
+        for at, (T, ap, an, hd, out) in ends.items():
+            tgt = {P: ap, N: an}
+            if at == swap_at:
+                # one line on to its through-hole pin on this layer, the other up through a via
+                # and across it on the top layer
+                done = False
+                for stay, rise in ((P, N), (N, P)):
+                    m = len(self.added)
+                    e_s, e_r = lines[stay][at], lines[rise][at]
+                    if self.l_hop(stay, e_s, tgt[stay], w, L, out, None):
+                        away = _unit(e_r[0] - e_s[0], e_r[1] - e_s[1])
+                        for v in self._rise_spots(e_r, away, out, vd):
+                            m2 = len(self.added)
+                            if self.via_ok(v[0], v[1], vd / 2, rise, None, T["w"], v[0], v[1], own_net_ok=True) \
+                                    and (v == e_r or self.l_hop(rise, e_r, v, w, L)):
+                                self.free_via(rise, v, vd, vdr)
+                                if self.hop(rise, v, tgt[rise], T["w"], None, None):
+                                    done = True
+                                    break
+                            while len(self.added) > m2:
+                                self.remove(self.added.pop())
+                    if done:
+                        break
+                    while len(self.added) > m:
+                        self.remove(self.added.pop())
+                if not done:
+                    return f"no room for the crossover at {T['ref']}"
+                self.crossovers += 1
+                continue
+            for net in (P, N):
+                if not self.l_hop(net, lines[net][at], tgt[net], w, L, out, None):
+                    return f"no room to join the pair on {L} at {T['ref']}"
+        return None
 
     def crossover(self, X, end, pin_pad, pin, out_dir, back, away, w) -> bool:
         """Line X ends at `end`, but its pin is on the far side of the partner line: via beside
@@ -367,8 +590,9 @@ class PairRouter:
                 if smp in self.c.vias:
                     self.c.vias.remove(smp)
             key = (a[0], a[1], b[0], b[1], w / 2, net)
-            if key in self.c.bsegs:
-                self.c.bsegs.remove(key)
+            lst = self.lsegs(entry.get("layer", "B.Cu"))
+            if key in lst:
+                lst.remove(key)
             if entry in self.c.joins:
                 self.c.joins.remove(entry)
             return
@@ -409,7 +633,7 @@ class PairRouter:
     def short_side(pb):
         return min(pb[2] - pb[0], pb[3] - pb[1])
 
-    def via_ok(self, x, y, r, net, own_pad, tw, sx, sy) -> bool:
+    def via_ok(self, x, y, r, net, own_pad, tw, sx, sy, own_net_ok: bool = False) -> bool:
         c = self.c
         if not (c.bx0 + r <= x <= c.bx1 - r and c.by0 + r <= y <= c.by1 - r):
             return False
@@ -419,7 +643,8 @@ class PairRouter:
             same = o.GetNetname() == net
             if _box_point_dist(ob, x, y) < r + (0.1 if same else c.clr):
                 return False
-        if any(math.hypot(x - vx, y - vy) < r + vr + c.clr for vx, vy, vr, _n in c.vias):
+        if any(math.hypot(x - vx, y - vy) < r + vr + c.clr for vx, vy, vr, n_ in c.vias
+               if not (own_net_ok and n_ == net)):
             return False
         if any(n_ != net and _seg_point_dist(a, b, cc, d, x, y) < r + hw + c.clr for a, b, cc, d, hw, n_ in c.segs_n):
             return False
@@ -512,7 +737,7 @@ class PairRouter:
         return False
 
     # ------------------------------------------------------------------ grid search
-    def grid_route(self, S, E, d0, d1, R, nets, skip=(), escape=0.0, bend=1.0):
+    def grid_route(self, S, E, d0, d1, R, nets, skip=(), escape=0.0, bend=1.0, layer: str = "F.Cu"):
         """Octilinear grid search with bend costs. `escape` > 0: cells within that distance of
         another net's pad cost 5x, so the route leaves room for the pins to escape."""
         c = self.c
@@ -554,10 +779,11 @@ class PairRouter:
                         for i in range(i0, i1 + 1):
                             if _box_point_dist(pb, x0 + i * GRID, y0 + j * GRID) < d:
                                 soft[j * nx + i] = 1
+        lid = c.board.GetLayerID(layer)
         for pd, _fp, pb in c.pads:
-            if pd.GetNetname() not in skip:
+            if pd.GetNetname() not in skip and (layer == "F.Cu" or pd.IsOnLayer(lid)):
                 mark_box(pb, R)
-        for a, b, cc, dd, hw, n_ in c.segs_n:
+        for a, b, cc, dd, hw, n_ in (c.segs_n if layer == "F.Cu" else self.lsegs(layer)):
             if n_ not in skip:
                 mark_seg(a, b, cc, dd, hw + R)
         for vx, vy, vr, n_ in c.vias:
@@ -739,13 +965,27 @@ class PairRouter:
                 for item in reversed(self.added[mark:]):
                     self.remove(item)
                 del self.added[mark:]
-            return f"no short path between {T1['ref']} and {T2['ref']}"
+            mark = len(self.added)
+            err2 = self.layer_route(T1, T2, P, N)
+            if err2 is None:
+                return None
+            while len(self.added) > mark:
+                self.remove(self.added.pop())
+            return f"no short path between {T1['ref']} and {T2['ref']}; {err2}"
         R = g / 2 + w + self.c.clr + 0.02
         for bend in (1.0, 6.0):
             err = self._coupled(T1, T2, m1, m2, R, g, w, P, N, bend)
             if err is None or not err.startswith("pair corners too tight"):
-                return err
-        return err
+                break
+        if err is None:
+            return None
+        mark = len(self.added)
+        err2 = self.layer_route(T1, T2, P, N)
+        if err2 is None:
+            return None
+        while len(self.added) > mark:
+            self.remove(self.added.pop())
+        return f"{err}; {err2}"
 
     def _coupled(self, T1, T2, m1, m2, R, g, w, P, N, bend):
         bw = min(T1["w"], T2["w"])
@@ -920,6 +1160,7 @@ class PairRouter:
         self.pair, self.added, self.stub_ids, self.coupled = pair, [], set(), []
         self.debug = None
         self.crossovers = 0
+        self.layer = None
         self.xdebug = []
         P, N = pair["p"], pair["n"]
         rep = {"p": P, "n": N, "ok": False}
@@ -1063,6 +1304,10 @@ class PairRouter:
                    coupled_mm=round(sum(_length(l[P]) for l in self.coupled), 2))
         if self.crossovers:
             rep["crossovers"] = self.crossovers
+        if self.layer:
+            rep["coupled_mm"] = round(rep["coupled_mm"] + getattr(self, "layer_coupled", 0.0), 2)
+            rep["layer"] = self.layer
+            rep["vias"] = sum(1 for it in self.added if it[0] == "v")
         if abs(skew) > SKEW_TOL:
             rep["match_log"] = getattr(self, "match_log", [])[:12]
         return rep
