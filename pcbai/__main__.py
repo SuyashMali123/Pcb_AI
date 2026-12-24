@@ -308,6 +308,10 @@ def cmd_pcb(args: argparse.Namespace) -> int:
           f"({r.get('fanout_vias', 0)} plane fan-out), {r.get('length_mm', 0)} mm of track")
     for h in rep.thermal:
         print(f"thermal: {h.line()}")
+    if r.get("stitch_vias") is not None:
+        bad = len(r.get("return_path_issues", []))
+        print(f"EMI: {r['stitch_vias']} GND stitching vias, pour kept back from the diff pair, "
+              f"return path: {'all signals over a plane' if not bad else f'{bad} nets with gaps (see warnings)'}")
     for dp in r.get("diff_pairs", []):
         if dp.get("ok"):
             print(f"pair {dp['p']}/{dp['n']}: {dp['width']} mm / {dp['gap']} mm gap, {dp['coupled_mm']} mm coupled, "

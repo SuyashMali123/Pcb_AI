@@ -149,6 +149,11 @@ class TestBoardEndToEnd(unittest.TestCase):
         self.assertEqual(dp["chain"], ["J1", "U4", "U1"])
         self.assertLessEqual(abs(dp["skew_mm"]), 1.25)
         self.assertGreater(dp["coupled_mm"], 5)
+        # EMI: stitched GND, every signal over a plane; thermal: the buck is cool
+        self.assertGreater(rep.routing["stitch_vias"], 20)
+        self.assertEqual(rep.routing["return_path_issues"], [])
+        self.assertTrue(rep.routing["pour_keepback"])
+        self.assertEqual([h.verdict for h in rep.thermal], ["ok"])
 
     def test_six_layer_board_is_clean(self):
         from pcbai.design import build_circuit, load_spec

@@ -230,7 +230,12 @@ def power_track_width(amps: float, rise_c: float = 10.0, oz: float = 1.0) -> flo
 DIELECTRIC = {2: (1.5, 4.5), 4: (0.21, 4.4), 6: (0.21, 4.4), 8: (0.21, 4.4), 10: (0.21, 4.4)}
 
 
-USB_SKEW_MAX = 1.25     # mm; common USB 2.0 high-speed intra-pair guideline (50 mil)
+USB_SKEW_MAX = 1.25
+# EMI: nets whose edges are fast enough that their return current follows the track
+FAST_NET = re.compile(r"USB_D|SCK|SCL|CLK|SWCLK|MCO|OSC|XTAL|SPI|SDIO|ETH|TX|RX|MOSI|MISO|SW_", re.I)
+SHIELD_NET = re.compile(r"SHIELD|CHASSIS|EARTH", re.I)
+RETURN_GAP_WARN = 2.0       # mm without a reference plane that is worth a look on a slow net
+STITCH_PITCH = (4.0, 6.0)   # edge fence and grid pitch of the GND stitching vias (kicad_side/emi.py)     # mm; common USB 2.0 high-speed intra-pair guideline (50 mil)
 
 
 def microstrip_z0(w: float, h: float, er: float, t: float = 0.035) -> float:
@@ -516,6 +521,22 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
             rep.problems.append(f"DRC {key}: {s['errors']} errors ({', '.join(t for t in s['types'] if t.startswith('error'))})")
         if s["warnings"]:
             rep.warnings.append(f"DRC {key}: {s['warnings']} warnings ({', '.join(t for t in s['types'] if t.startswith('warning'))})")
+    # return path: fast signals need an unbroken plane under them; others only no long gaps
+    fast = {n for dp in plan.get("diff_pairs", []) for n in (dp["p"], dp["n"])} | set(plan.get("critical_nets", []))
+    fast |= {n for n in rep.routing.get("net_length", {}) if FAST_NET.search(n.split("/")[-1])}
+    rep.routing["return_path_issues"] = []
+    power_nets = set(plan["rules"]["classes"].get("Power", {}).get("nets", []))
+    for rp in rep.routing.get("return_path", []):
+        name = rp["net"].split("/")[-1]
+        if SHIELD_NET.search(name) or not rp["gap_mm"] or (rp["net"] in power_nets and rp["net"] not in fast):
+            continue            # supplies carry DC: their return path is the plane anyway
+        if rp["net"] in fast or rp["max_gap_mm"] >= RETURN_GAP_WARN:
+            rep.routing["return_path_issues"].append(rp)
+            rep.warnings.append(f"return path: {name} runs {rp['gap_mm']} mm without a plane on the next layer "
+                                f"(longest {rp['max_gap_mm']} mm at x={rp['at'][0]}, y={rp['at'][1]})"
+                                + (" - a fast signal" if rp["net"] in fast else ""))
+    if rep.routing.get("stitch_vias"):
+        rep.routing["stitch_pitch_mm"] = STITCH_PITCH
     usb = plan["rules"]["classes"].get("USB", {}).get("nets")
     routed_pair = any(dp.get("ok") for dp in rep.routing.get("diff_pairs", []))
     if routed_pair:

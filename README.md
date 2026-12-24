@@ -228,6 +228,11 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   error. Thermal pads (exposed pads, power tabs) on a plane net connect solidly to the planes and
   get a grid of thermal vias when the footprint has none; regulator pads on plane nets connect
   solidly too. `pcbai spec` picks an LDO only where it stays below 100 C, else the buck;
+- **EMI**: GND pours on both outer layers (kept back from the differential pair so it stays an
+  edge-coupled microstrip), GND stitching vias every 4 mm along the board edge and on a 6 mm grid
+  wherever they clear everything, and a return-path check that every signal track has a plane
+  on the next layer: fast nets (USB, clocks, SPI/I2C, UART, switch nodes) are flagged at any
+  stretch over 1 mm without one, other signals over 2 mm;
 - **plane fan-out**: every SMD pad on a plane net gets a short track and via; pads inside a
   footprint keep-out (e.g. the SHT4x) first get an escape stub; where no via fits, a short hop to
   the nearest same-net pad or via;
@@ -261,7 +266,8 @@ Freerouting runs locally with its analytics switched off (`-da`) and Java's netw
 design does not leave the machine. `--passes N` sets its pass limit, `--no-outputs` stops after DRC.
 
 What it does not do yet: thermal simulation (the temperatures are estimates; use the datasheet's
-theta_JA where it matters), ground stitching and return-path checks, pairs other than USB D+/D-, impedance for inner-layer (stripline) routing, copper pours on the outer layers, or any placement judgement the
+theta_JA where it matters), EMC simulation or pre-compliance (stitching and return paths are
+rules of thumb, not a radiated-emission prediction), pairs other than USB D+/D-, impedance for inner-layer (stripline) routing, copper pours on the outer layers, or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools

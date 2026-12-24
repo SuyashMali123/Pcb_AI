@@ -594,6 +594,8 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
                and bb[0] <= mm(q.GetPosition().x) <= bb[2] and bb[1] <= mm(q.GetPosition().y) <= bb[3]]
         thermal_pads.append(key)
         if own:                      # the footprint's thermal-via variant: already there
+            for q in own:            # solid too: spokes inside the exposed pad make no sense
+                q.SetLocalZoneConnection(pcbnew.ZONE_CONNECTION_FULL)
             pre_done.add(key)
             continue
         nxv = max(1, int((bb[2] - bb[0] - tvd) / pitch + 1e-6) + 1)      # vias fully inside the pad
@@ -1207,12 +1209,16 @@ def do_import(plan: dict) -> None:
     dangling = remove_dangling(board)
     widened = widen_power_tracks(board, plan)
     hidden = tidy_silk(board, plan)
-    if int(plan["board"].get("layers", 2)) == 2 and plan.get("planes", {}).get("B.Cu"):
-        gnd = board.FindNet(plan["planes"]["B.Cu"])
-        if gnd is not None:     # top-side GND pour around the routed tracks
-            add_zone(board, pcbnew.F_Cu, gnd, plan, priority=0)
-    # inner signal layers the router did not need: GND pour (more shielding, balanced copper)
+    import emi
     gnd = board.FindNet(plan.get("gnd_net", "GND"))
+    keepback = emi.pair_keepback(board, plan, max(0.5, 3 * min([dp["gap"] for dp in plan.get("diff_pairs", [])] or [0.2])))
+    # GND pours on the outer layers (on 2 layers the bottom one is the plane already)
+    have = {(z.GetLayer(), z.GetNetname()) for z in board.Zones() if not z.GetIsRuleArea()}
+    if gnd is not None:
+        for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
+            if (layer, gnd.GetNetname()) not in have:
+                add_zone(board, layer, gnd, plan, priority=0)
+    # inner signal layers the router did not need: GND pour (more shielding, balanced copper)
     used = {t.GetLayer() for t in board.GetTracks() if not isinstance(t, pcbnew.PCB_VIA)}
     poured = []
     for lname in plan.get("inner_signal_layers", []):
@@ -1222,7 +1228,12 @@ def do_import(plan: dict) -> None:
             poured.append(lname)
     filler = pcbnew.ZONE_FILLER(board)
     filler.Fill(board.Zones())
+    stitched = emi.stitch(board, plan, gnd) if gnd is not None else 0
+    if stitched:
+        filler = pcbnew.ZONE_FILLER(board)
+        filler.Fill(board.Zones())
     board.BuildConnectivity()
+    rpath = emi.return_path(board, plan)
     pcbnew.SaveBoard(plan["pcb"], board)
     tracks = [t for t in board.GetTracks()]
     vias = [t for t in tracks if isinstance(t, pcbnew.PCB_VIA)]
@@ -1233,7 +1244,8 @@ def do_import(plan: dict) -> None:
             per_net[t.GetNetname()] = per_net.get(t.GetNetname(), 0.0) + mm(t.GetLength())
     print(json.dumps({"tracks": len(tracks) - len(vias), "vias": len(vias), "length_mm": round(length, 1),
                       "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling,
-                      "widened_power": widened, "gnd_poured": poured,
+                      "widened_power": widened, "gnd_poured": poured, "stitch_vias": stitched,
+                      "pour_keepback": keepback, "return_path": rpath,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
 
 
