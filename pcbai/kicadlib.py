@@ -18,7 +18,8 @@ ROOTS = [
     "C:/Program Files/KiCad/*/share/kicad/{sub}",
 ]
 ENV = {"symbols": ("KICAD10_SYMBOL_DIR", "KICAD9_SYMBOL_DIR"),
-       "footprints": ("KICAD10_FOOTPRINT_DIR", "KICAD9_FOOTPRINT_DIR")}
+       "footprints": ("KICAD10_FOOTPRINT_DIR", "KICAD9_FOOTPRINT_DIR"),
+       "3dmodels": ("KICAD10_3DMODEL_DIR", "KICAD9_3DMODEL_DIR")}
 
 
 def _find(kind: str, sub: str) -> Path | None:
@@ -38,6 +39,10 @@ def symbol_dir() -> Path | None:
 
 def footprint_dir() -> Path | None:
     return _find("Footprints", "footprints")
+
+
+def model_dir() -> Path | None:
+    return _find("Packages3D", "3dmodels")
 
 
 @lru_cache(maxsize=1)

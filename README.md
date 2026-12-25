@@ -232,7 +232,13 @@ assembler and the enclosure need:
   is checked again and anything left is a warning naming the pad or via;
 - 3D, from the board STEP (every part named by its reference): height of each part above the
   top and below the bottom (limits: `mechanical: {max_height_top_mm: 8, max_height_bottom_mm: 2}`),
-  and footprints whose model file the library lacks. With `mechanical: {enclosure: case.step,
+  and footprints whose model file the library lacks. Such a model is made first: a package that
+  KiCad's footprint generator knows by name (VQFN-16 3x3, VQFN-24 4x4, ...) gets its real model
+  from the generator's CadQuery script; otherwise a box over the fabrication outline, as high as
+  the part's `height_mm` (or `mechanical: {heights: {J2: 13.5}}`), or 1.0 mm for a QFN/DFN/SON/LGA
+  (their upper bound), reported as a placeholder. A connector with no height given stays without
+  a model, with a warning asking for one. The models go to `pcbai_lib/` beside the board and the
+  footprints point there through `${KIPRJMOD}`. With `mechanical: {enclosure: case.step,
   board_at_mm: [x, y, z], board_rotate_deg: 0, clearance_mm: 0.5}` (where the board's lower-left
   bottom corner sits in the enclosure's coordinates) every part and the board are intersected
   with the enclosure: an overlap is an error naming the part, a gap under the clearance a warning.
@@ -361,6 +367,13 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   (their current reaches the ball through its via and the plane). Tested with an STM32G474 in
   TFBGA-100 (0.8 mm) on 4 layers; 0.5/0.65 mm pitch BGAs need via-in-pad (HDI) and are not
   handled;
+- **length-matched groups**: after routing, the nets of a group (RMII's TXD0/TXD1/TX_EN and
+  RXD0/RXD1/CRS_DV by default, any bus you name with `length_groups: [{name: QSPI, nets: [QSPI_CLK,
+  QSPI_IO0, ...], tolerance_mm: 2}]`) are measured, and each net more than the tolerance shorter
+  than the longest gets serpentine bumps on its longest straight segments, only where they keep the
+  clearance (more next to a differential pair), the board edge and keepouts, with 3x the track
+  width between turns. A group still out of tolerance is a warning with every net's length
+  (example: LAN8720A board, RMII TX spread 5.2 -> 2.7 mm, 3 bumps, DRC clean);
 - **MCU pins kept for fixed functions**: a peripheral that can sit on several pins (a UART's
   driver enable, FDCAN, SPI) keeps off the only pins of USB, SWD and the oscillators, and the
   peripheral instance that needs none of them is preferred, so USB still fits after CAN and
@@ -449,7 +462,9 @@ clocks or common mode), coupled routing where a pair's pins are too crowded on e
 then goes to the autorouter with a warning), length matching on segments too short for a bump
 (a pair that is two short hops between neighbouring parts keeps its skew, with a warning),
 Ethernet chips other than the W5500, ENC28J60 and LAN8720A, fine-pitch BGAs (0.65 mm and below: via-in-pad),
-length-matched buses (DDR),
+DDR memory (length groups are matched, but fly-by topology, on-die termination and the address/command
+timing a DDR layout needs are not), a differential pair into an inner BGA ball (it goes to the autorouter
+with a warning),
 blind/buried vias, the assembler's reel rotations (only the corrections you give), or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 

@@ -91,6 +91,7 @@ class Design:
     interfaces: dict[str, dict] = field(default_factory=dict)
     block_notes: dict[str, list[str]] = field(default_factory=dict)
     edge_parts: dict[str, str] = field(default_factory=dict)     # ref -> board edge (top/bottom/left/right)
+    length_groups: list[dict] = field(default_factory=list)      # {name, nets, tolerance_mm}: matched after routing
     no_plane_under: list[str] = field(default_factory=list)      # parts with no plane/pour beneath (magnetics)
 
     # passives -----------------------------------------------------------
@@ -909,6 +910,10 @@ def _eth_lan8720(d: Design, ref: str, blk: str, rail: str) -> None:
                 "pull-up; MODE[2:0] straps (internal pull-ups, all capable with auto-negotiation) are read "
                 "from the RXD/CRS_DV pins, so the MCU must leave them undriven during reset")
     d.interfaces.setdefault("ETH", {})["rmii"] = True
+    # RMII samples TXD/RXD on REF_CLK edges (50 MHz, 20 ns): keep each direction's lines within a
+    # few mm of each other (pcb-ai practice; the timing margin itself is nanoseconds)
+    d.length_groups += [{"name": "RMII TX", "nets": ["ETH_TXD0", "ETH_TXD1", "ETH_TX_EN"], "tolerance_mm": 5.0},
+                        {"name": "RMII RX", "nets": ["ETH_RXD0", "ETH_RXD1", "ETH_CRS_DV"], "tolerance_mm": 5.0}]
     if d.mcu:
         pins = assign_pins(d, [f for f, _n in RMII], "RMII")
         for f, net in RMII:

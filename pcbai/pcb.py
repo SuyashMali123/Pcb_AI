@@ -586,6 +586,7 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         "gnd_net": kn.get("GND", "GND"),
         "critical_nets": sorted(kn[n] for n in circ.nets if n.startswith("SW_")),
         "diff_pairs": diff_pairs,
+        "length_groups": length_groups(d, kn),
         "edge_parts": list(constraints.get("connectors_on_edge", []) or []) + list(d.edge_parts),
         "edge_side": dict(d.edge_parts),
         "no_plane_under": list(getattr(d, "no_plane_under", [])),
@@ -755,9 +756,42 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
     for it in best.routing.get("silk_issues", []):
         best.warnings.append(f"silkscreen: {it['ref']} reference {it['issue']}")
     if outputs:
+        fill_models(d, best)
         best.outputs = fabrication_outputs(best.pcb, sch, int(best.plan["board"]["layers"]))
         assembly_and_mechanics(d, best, out_dir, name)
     return best
+
+
+def length_groups(d: Design, kn: dict) -> list[dict]:
+    """Nets matched in length after routing: the recipes' groups (RMII) and the spec's own
+    (`length_groups: [{name, nets: [...], tolerance_mm}]`, e.g. a parallel bus)."""
+    out = []
+    for g in list(d.length_groups) + list(d.spec.get("length_groups", []) or []):
+        nets = [kn.get(n, n) for n in g.get("nets", []) if n in d.circ.nets]
+        if len(nets) >= 2:
+            out.append({"name": str(g.get("name", "group")), "nets": nets,
+                        "tolerance_mm": float(g.get("tolerance_mm", 5.0))})
+    return out
+
+
+def part_heights(spec: dict) -> dict[str, float]:
+    """ref -> body height (mm) from the spec: parts[].height_mm, then mechanical.heights."""
+    out = {str(p["ref"]): float(p["height_mm"]) for p in spec.get("parts", []) or []
+           if isinstance(p, dict) and p.get("height_mm") is not None and p.get("ref")}
+    out.update({str(k): float(v) for k, v in ((spec.get("mechanical") or {}).get("heights") or {}).items()})
+    return out
+
+
+def fill_models(d: Design, rep: PcbReport) -> None:
+    """3D models the KiCad library lacks: built by the footprint generator, or a placeholder box."""
+    from pcbai import modelfill
+    try:
+        got = modelfill.fill(rep.pcb, part_heights(d.spec))
+    except Exception as exc:                 # never lose a routed board over a 3D model
+        rep.warnings.append(f"3D models: could not fill missing models ({exc})")
+        return
+    rep.routing["models_made"] = got.made
+    rep.warnings += got.warnings
 
 
 def assembly_and_mechanics(d: Design, rep: PcbReport, out_dir: Path, name: str) -> None:
@@ -888,6 +922,11 @@ def _build_once(d: Design, out_dir: Path, name: str, sch: Path | None, libraries
             rep.warnings.append(f"{dp['p']}/{dp['n']}: the ground via at its layer change {lost} reached only one "
                                 "ground layer and was removed; the return current crosses at the nearest "
                                 "stitching via or decoupling capacitor: keep one within 2 mm")
+    for g in rep.routing.get("length_groups", []):
+        if not g.get("ok", True):
+            rep.warnings.append(f"length group {g['name']}: lengths differ by {g['spread_mm']} mm after tuning "
+                                f"(tolerance {g['tolerance_mm']} mm; no room for more serpentine): "
+                                + ", ".join(f"{n} {L} mm" for n, L in g["after"].items()))
     simulate_board(d, rep, out_dir / f"{name}_thermal.png", ambient)
     for key, s in rep.drc.items():
         if s["errors"]:

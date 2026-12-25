@@ -193,6 +193,9 @@ AMPS = (0.3, 0.45, 0.6, 0.8, 1.0)
 GAIN = 2 * (math.sqrt(2) - 1)           # length added per mm of 45-degree bump height
 
 
+BGA_NECK_MM = 0.15          # pair tracks neck down to this between BGA balls
+
+
 def _bump_dims(w: float, clr: float):
     return max(w + 0.1, 0.3), w + clr + 0.1, max(w, 0.25)    # flat top, space between bumps, end margin
 
@@ -745,6 +748,14 @@ class PairRouter:
             if self.c.path_clear(net, pts, [w] * (len(pts) - 1)):
                 self.track(net, pts, w)
                 return True
+        # into a ball grid: neck down between the balls (the local BGA clearance applies there)
+        boxes = getattr(self.c, "bga_boxes", [])
+        nw = max(self.c.rules["min_track"], BGA_NECK_MM)
+        if nw < w and any(_box_point_dist(cy, *q) <= 0 for cy in boxes for q in (a, b)):
+            for pts in self.hop_candidates(a, b, da, db):
+                if self.c.path_clear(net, pts, [nw] * (len(pts) - 1)):
+                    self.track(net, pts, nw)
+                    return True
         # grid search for the single track, then join its ends to a and b
         path = self.grid_route(a, b, da, db, w / 2 + self.c.clr + 0.01, (net,), skip=(net,))
         if not path:

@@ -990,20 +990,35 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
         joins.append({"net": net, "a": [ax, ay], "b": [bx, by], "w": tw})
         return t
 
+    bga_boxes: list[tuple] = []          # courtyards of BGAs (filled by the BGA pass below)
+
     def path_clear(net: str, pts, widths) -> bool:
         for (ax, ay), (bx, by), tw in zip(pts, pts[1:], widths):
             if seg_in_rule_area(ax, ay, bx, by, tw / 2):
                 return False
+            # the .kicad_dru rule: both items touching one BGA's courtyard -> the local clearance
+            inside = [cy for cy in bga_boxes if _box_seg_dist(cy, ax, ay, bx, by) <= tw / 2]
+            lc = max(BGA_CLEARANCE, rules["min_clearance"]) + 0.005
+
+            def need(touches) -> float:
+                return lc if inside and any(touches(cy) for cy in inside) else clr
             for o, ofp, ob in pads:
-                if o.GetNetname() != net and _box_seg_dist(ob, ax, ay, bx, by) < tw / 2 + clr:
-                    return False
+                if o.GetNetname() != net:
+                    d = _pad_seg_dist(o, ob, ax, ay, bx, by)
+                    if d < tw / 2 + clr and d < tw / 2 + need(lambda cy: _box_box_touch(cy, ob)):
+                        return False
             for a_, b_, c_, d_, hw, n_ in segs_n:
-                if n_ != net and _seg_seg_dist(ax, ay, bx, by, a_, b_, c_, d_) < hw + tw / 2 + clr:
-                    return False
+                if n_ != net:
+                    d = _seg_seg_dist(ax, ay, bx, by, a_, b_, c_, d_)
+                    if d < hw + tw / 2 + clr and \
+                            d < hw + tw / 2 + need(lambda cy: _box_seg_dist(cy, a_, b_, c_, d_) <= hw):
+                        return False
             for v in vias:
                 vx, vy, vr, n_ = v
-                if n_ != net and v not in below and _seg_point_dist(ax, ay, bx, by, vx, vy) < vr + tw / 2 + clr:
-                    return False
+                if n_ != net and v not in below:
+                    d = _seg_point_dist(ax, ay, bx, by, vx, vy)
+                    if d < vr + tw / 2 + clr and d < vr + tw / 2 + need(lambda cy: _box_point_dist(cy, vx, vy) <= vr):
+                        return False
         return True
 
     # critical power paths first (buck switch node -> inductor): short, wide and direct, drawn
@@ -1136,6 +1151,10 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             continue
         pitch, idx, cols, rows = grid
         ref = fp.GetReference()
+        cy_ = fp.GetCourtyard(pcbnew.F_CrtYd)
+        if cy_.OutlineCount():
+            bb_ = cy_.BBox()
+            bga_boxes.append((mm(bb_.GetLeft()), mm(bb_.GetTop()), mm(bb_.GetRight()), mm(bb_.GetBottom())))
         bx = [mm(q.GetPosition().x) for q, _ij in idx]
         by = [mm(q.GetPosition().y) for q, _ij in idx]
         bcx, bcy = (min(bx) + max(bx)) / 2, (min(by) + max(by)) / 2
@@ -1202,7 +1221,7 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             made=made, joins=joins, add_track=add_track, path_clear=path_clear, in_rule_area=in_rule_area,
             pre_done=pre_done, keep=_KEEP, x0=x0, y0=y0, w=w, h=h, edge=edge, bx0=x0 + edge, by0=y0 + edge,
             bx1=x0 + w - edge, by1=y0 + h - edge, track_areas=[_bbox_mm(z.Outline()) for z in areas["t"]],
-            courtyards=courtyards, bsegs=[], below=below)
+            courtyards=courtyards, bsegs=[], below=below, bga_boxes=bga_boxes)
         pair_report = diffpair.route_pairs(ctx, plan["diff_pairs"])
 
     # thermal: a part's thermal pad (exposed pad, power tab) connects solidly to the planes and,
@@ -1458,6 +1477,10 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
     return {"fanout_vias": done, "fanout_failed": [f[1] for f in failed], "route_pairs": pairs,
             "diff_pairs": pair_report, "thermal_vias": thermal_vias, "thermal_pads": thermal_pads,
             "bga": bga_report}
+
+
+def _box_box_touch(a, b) -> bool:
+    return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
 
 
 def _round_pad(o):
@@ -2151,6 +2174,8 @@ def do_import(plan: dict) -> None:
         t_split += split_t_junctions(board)       # splitting can leave a sliver past the T: then clean
         dangling += remove_dangling(board)
     dangling += remove_dangling(board, stubs=True)
+    import tune
+    length_groups = tune.match_groups(board, plan, _KEEP)
     import emi
     gnd = board.FindNet(plan.get("gnd_net", "GND"))
     keepback = emi.pair_keepback(board, plan, max(0.5, 3 * min([dp["gap"] for dp in plan.get("diff_pairs", [])] or [0.2])))
@@ -2212,6 +2237,7 @@ def do_import(plan: dict) -> None:
                       "widened_power": widened, "gnd_poured": poured, "stitch_vias": stitched,
                       "pour_keepback": keepback, "return_path": rpath, "layout": layout, "repaired": repaired,
                       "sim": sim, "dead_vias": dead_vias, "silk_issues": silk_issues, "assembly": assembly,
+                      "length_groups": length_groups,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
 
 
