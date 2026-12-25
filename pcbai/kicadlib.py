@@ -124,13 +124,14 @@ def symbol_index() -> list[dict]:
     return out
 
 
-def _name_matches(sym_name: str, mpn: str) -> int:
+def _name_matches(sym_name: str, mpn: str, optional_x: bool = False) -> int:
     """How well a library symbol name matches a manufacturer part number (0 = no)."""
     s, m = sym_name.upper(), mpn.upper()
     if s == m:
         return 100
     # KiCad uses 'x' for "any character" (STM32G0B1CBTx, SHT4x); ordering suffixes may follow
-    pat = "".join("." if c == "X" and i > 2 else re.escape(c) for i, c in enumerate(s))
+    any_ = ".?" if optional_x else "."
+    pat = "".join(any_ if c == "X" and i > 2 else re.escape(c) for i, c in enumerate(s))
     if re.fullmatch(pat, m):
         return 90
     if re.match(pat + r"[-_/#A-Z0-9]{0,8}$", m):
@@ -140,11 +141,24 @@ def _name_matches(sym_name: str, mpn: str) -> int:
     return 0
 
 
+MICROCHIP_GRADE = re.compile(r"^([A-Z0-9]+?)(T?)(?:-[IEHV])?/([A-Z0-9]+)$", re.I)
+
+
+def _microchip_form(mpn: str) -> str:
+    """Microchip's PART[T]-GRADE/PKG ('ENC28J60-I/SS', 'ENC28J60T/SO') in KiCad's spelling
+    ('ENC28J60-SS', 'x' standing for the optional tape-and-reel T)."""
+    m = MICROCHIP_GRADE.match(mpn)
+    return f"{m.group(1)}{m.group(2)}-{m.group(3)}" if m else ""
+
+
 def find_symbol(mpn: str) -> list[tuple[int, str]]:
     """Library symbols for a part number: [(score, 'Library:Symbol')], best first."""
+    alt = _microchip_form(mpn)
     scored = []
     for rec in symbol_index():
         sc = _name_matches(rec["name"], mpn)
-        if sc:
+        if not sc and alt:
+            sc = _name_matches(rec["name"], alt, optional_x=True) - 5
+        if sc > 0:
             scored.append((sc, rec["id"]))
     return sorted(scored, key=lambda t: (-t[0], t[1]))

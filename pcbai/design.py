@@ -198,6 +198,11 @@ def mcu_functions(d: Design) -> dict[str, list[tuple[str, str]]]:
         for alt in find_all(pin, "alternate"):
             func, remap = _strip_alt(str(alt[1]))
             out.setdefault(func, []).append((num, str(alt[1])))
+            # shared functions under each name: F4/F7 'SYS_JTMS-SWDIO' is also SYS_SWDIO
+            m = re.fullmatch(r"([A-Z]+_)(\w+)-(\w+)", func)
+            if m:
+                for name in (m.group(2), m.group(3)):
+                    out.setdefault(m.group(1) + name, []).append((num, str(alt[1])))
     for func in out:
         out[func].sort(key=lambda t: ("(" in t[1], int(t[0]) if t[0].isdigit() else 0))
     return out
@@ -384,6 +389,31 @@ def recipe_mcu(d: Design, ref: str, entry: dict) -> None:
                 n_vdd += 1
     d.C(4.7e-6, blk, rail, "GND", voltage=d.rating(rail))
     d.note(blk, f"{n_vdd} x 100n, one per supply pin, placed at the pin; 4.7u bulk")
+    # dedicated pins of the larger STM32 (F2/F4/F7/H7): core regulator capacitors, boot and supply straps
+    vcaps = [p for p in sym.pins if re.fullmatch(r"VCAP_?\d?", p.name, re.I)]
+    for i, p in enumerate(vcaps, 1):
+        net = f"VCAP{i}" if len(vcaps) > 1 else "VCAP"
+        c.connect(net, (ref, p.number))
+        d.used_pins.add(p.number)
+        d.C(2.2e-6 if len(vcaps) > 1 else 4.7e-6, blk, net, "GND", voltage=6.3)
+    if vcaps:
+        d.note(blk, f"{', '.join(p.name for p in vcaps)}: {'2.2u' if len(vcaps) > 1 else '4.7u'} low-ESR "
+                    "ceramic each to GND at the pin (internal core regulator, ESR < 1 ohm; ST AN4488)")
+    for p in sym.pins:
+        name = p.name.upper()
+        if name == "BOOT0":
+            c.connect("BOOT0", (ref, p.number))
+            d.used_pins.add(p.number)
+            d.R(10e3, blk, "BOOT0", "GND", tol="5%")
+            d.note(blk, "BOOT0: 10k to GND (boot from flash; pull it high to enter the ROM bootloader)")
+        elif name == "PDR_ON":
+            c.connect(rail, (ref, p.number))
+            d.used_pins.add(p.number)
+            d.note(blk, "PDR_ON to VDD: internal power-on/power-down reset enabled")
+        elif name == "BYPASS_REG":
+            c.connect("GND", (ref, p.number))
+            d.used_pins.add(p.number)
+            d.note(blk, "BYPASS_REG to GND: internal core regulator on")
     reset = next((p for p in sym.pins if re.fullmatch(r"~?\{?N?RST\}?|~\{RESET\}|NRST", p.name)), None)
     if reset is None and fam.get("reset_pin_name"):
         reset = next(p for p in sym.pins if p.name == fam["reset_pin_name"])
@@ -599,21 +629,89 @@ ETH_JACK = ("Connector:RJ45_Hanrun_HR911105A_Horizontal", "Connector_RJ:RJ45_Han
             "HR911105A")
 
 
-def recipe_ethernet(d: Design, ref: str, entry: dict) -> None:
-    """WIZnet W5500 (SPI, MAC + PHY) with a MagJack (HR911105A: transformer, Bob-Smith network and
-    LEDs inside), wired as WIZnet's reference schematic 'W5500-Ref-RJ45WithMag' (2015-09-25)."""
+ETH_BEAD = ("Inductor_SMD:L_0603_1608Metric", "BLM18PG121SN1D")     # 120R @ 100 MHz, 2 A
+XTAL_STRAY_PF = 4.0             # board + pin capacitance assumed beside each crystal load capacitor
+E12_PF = [10, 12, 15, 18, 22, 27, 33, 39, 47, 56, 68, 82]
+
+
+def _load_caps(load_pf: float) -> float:
+    """Each of the two crystal capacitors for a load capacitance: 2 * (CL - stray), nearest E12."""
+    want = 2 * (load_pf - XTAL_STRAY_PF)
+    return min(E12_PF, key=lambda v: abs(v - want)) * 1e-12
+
+
+def _eth_crystal(d: Design, blk: str, xi: str, xo: str, cap: float | None = None, rf: float | None = None) -> str:
+    """25 MHz crystal (3225, 30 ppm, 18 pF load); cap per side computed from the load unless given."""
     c = d.circ
-    blk = c.parts[ref].block
-    if not c.parts[ref].value.upper().startswith("W5500"):
-        raise DesignError(f"{ref} {c.parts[ref].value}: the Ethernet recipe covers the W5500 (SPI); "
-                          "for other PHYs connect the pins in 'connections:'")
-    rail = entry.get("supply") or d.interfaces.get("mcu", {}).get("rail", "+3V3")
+    y = c.add("Y", "Device:Crystal_GND24", "25MHz", "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm", blk,
+              Frequency="25MHz", Tolerance="30ppm", Load="18pF")
+    c.connect(xi, (y, "1"))
+    c.connect(xo, (y, "3"))
+    c.connect("GND", (y, "2"), (y, "4"))
+    cap = cap or _load_caps(18.0)
+    d.C(cap, blk, xi, "GND", voltage=50)
+    d.C(cap, blk, xo, "GND", voltage=50)
+    if rf:
+        d.R(rf, blk, xi, xo, tol="5%")
+    return y
+
+
+def _eth_jack(d: Design, blk: str, rail: str, rx: tuple[str, str], tct: str, rct: str,
+              leds: dict[str, str], led_res: list[tuple[float, str, str]], led_note: str) -> str:
+    """HR911105A MagJack on a board edge: pairs, centre taps, LEDs (pins 9/10 green, 12/11 yellow;
+    anode, cathode), shield 1nF/2kV to GND; nothing on the planes under it."""
+    c = d.circ
+    opts = _iface_opts(d, "ETHERNET") or _iface_opts(d, "ETH")
+    lib_id, fp, mpn = ETH_JACK
+    j = c.add("J", lib_id, "RJ45 MagJack", opts.get("connector_footprint", fp), blk, MPN=mpn)
+    for pin, net in (("1", "ETH_TX_P"), ("2", "ETH_TX_N"), ("3", rx[0]), ("6", rx[1]), ("4", tct), ("5", rct),
+                     ("8", "ETH_SHIELD"), ("SH", "ETH_SHIELD"), *leds.items()):
+        c.connect(net, (j, pin))
+    c.no_connect(j, "7")
+    for val, na, nb in led_res:
+        d.R(val, blk, na, nb, tol="5%")
+    cap = d.C(1e-9, blk, "ETH_SHIELD", "GND")
+    c.parts[cap].footprint = "Capacitor_SMD:C_1206_3216Metric"
+    c.parts[cap].fields["Voltage"] = "2kV"
+    c.flag_nets.add("ETH_SHIELD")
+    side = opts.get("edge", "left")
+    d.edge_parts[j] = side
+    d.note(blk, f"{j} HR911105A MagJack on the {side} edge: transformer, 75R Bob-Smith network, 1000pF "
+                f"and LEDs inside ({led_note})")
+    d.no_plane_under.append(j)
+    return j
+
+
+def _eth_bead(d: Design, blk: str, rail: str, net: str, part: tuple[str, str] | None = None) -> str:
+    fp, mpn = part or ETH_BEAD
+    fb = d.circ.add("FB", "Device:FerriteBead_Small", "120R@100MHz", fp, blk, MPN=mpn)
+    d.circ.connect(rail, (fb, "1"))
+    d.circ.connect(net, (fb, "2"))
+    return fb
+
+
+def _eth_spi(d: Design, blk: str, rail: str, chip: str, pullups: tuple[str, ...], mode: str) -> None:
+    if not d.mcu:
+        return
+    pins = assign_pins(d, ["SPI{n}_SCK", "SPI{n}_MISO", "SPI{n}_MOSI"], "Ethernet SPI")
+    for net, key in (("ETH_SCK", "_SCK"), ("ETH_MISO", "_MISO"), ("ETH_MOSI", "_MOSI")):
+        mcu_connect(d, net, *pins[next(k for k in pins if k.endswith(key))])
+    for net in ("ETH_CS", "ETH_INT", "ETH_RST"):
+        free_gpio(d, net)
+    for net in pullups:
+        d.R(10e3, blk, net, rail, tol="5%")
+    d.note(blk, f"SPI to the MCU ({mode}); CS, INT and RESET on GPIOs; 10k pull-ups on "
+                f"{', '.join(n.replace('ETH_', '') for n in pullups)} ({chip} stays deselected and out of "
+                "reset while the MCU boots)")
+
+
+def _eth_w5500(d: Design, ref: str, blk: str, rail: str) -> None:
+    """WIZnet W5500 (SPI, MAC + PHY + TCP/IP), wired as WIZnet's reference schematic
+    'W5500-Ref-RJ45WithMag' (2015-09-25)."""
+    c = d.circ
     arail = rail + "A"
     d.rails.setdefault(arail, d.rails.get(rail, 3.3))
-    fb = c.add("FB", "Device:FerriteBead_Small", "120R@100MHz", "Inductor_SMD:L_0603_1608Metric", blk,
-               MPN="HH-1M1608-121JT")
-    c.connect(rail, (fb, "1"))
-    c.connect(arail, (fb, "2"))
+    fb = _eth_bead(d, blk, rail, arail, ("Inductor_SMD:L_0603_1608Metric", "HH-1M1608-121JT"))
     c.flag_nets.add(arail)              # supplied through the bead: a power flag for ERC
     sym = c.lib().get(c.parts[ref].lib_id)
     nets = {"TXP": "ETH_TX_P", "TXN": "ETH_TX_N", "RXP": "ETH_RX_P", "RXN": "ETH_RX_N", "EXRES1": "ETH_EXRES",
@@ -642,14 +740,7 @@ def recipe_ethernet(d: Design, ref: str, entry: dict) -> None:
     d.R(12.4e3, blk, "ETH_EXRES", "GND", tol="1%")
     d.C(4.7e-6, blk, "ETH_TOCAP", "GND", voltage=10)
     d.C(10e-9, blk, "ETH_1V2O", "GND", voltage=10)
-    y = c.add("Y", "Device:Crystal_GND24", "25MHz", "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm", blk,
-              Frequency="25MHz", Tolerance="30ppm", Load="18pF")
-    c.connect("ETH_XI", (y, "1"))
-    c.connect("ETH_XO", (y, "3"))
-    c.connect("GND", (y, "2"), (y, "4"))
-    d.C(18e-12, blk, "ETH_XI", "GND", voltage=50)
-    d.C(18e-12, blk, "ETH_XO", "GND", voltage=50)
-    d.R(1e6, blk, "ETH_XI", "ETH_XO", tol="5%")
+    _eth_crystal(d, blk, "ETH_XI", "ETH_XO", cap=18e-12, rf=1e6)
     # line side: TX 49.9R to the analog rail, centre tap through 10R with 22n; RX 49.9R to a 10n
     # node, the RX lines isolated from the jack's centre tap by 6.8n (WIZnet's note for MagJacks)
     d.R(49.9, blk, "ETH_TX_P", arail)
@@ -661,43 +752,168 @@ def recipe_ethernet(d: Design, ref: str, entry: dict) -> None:
     d.C(10e-9, blk, "ETH_RXT", "GND", voltage=d.rating(arail))
     d.C(6.8e-9, blk, "ETH_RX_P", "ETH_RD_P", voltage=50)
     d.C(6.8e-9, blk, "ETH_RX_N", "ETH_RD_N", voltage=50)
-    opts = _iface_opts(d, "ETHERNET") or _iface_opts(d, "ETH")
-    lib_id, fp, mpn = ETH_JACK
-    j = c.add("J", lib_id, "RJ45 MagJack", opts.get("connector_footprint", fp), blk, MPN=mpn)
-    for pin, net in (("1", "ETH_TX_P"), ("2", "ETH_TX_N"), ("3", "ETH_RD_P"), ("6", "ETH_RD_N"), ("4", "ETH_CT"),
-                     ("5", rail), ("8", "ETH_SHIELD"), ("SH", "ETH_SHIELD"), ("9", rail), ("12", rail)):
-        c.connect(net, (j, pin))
-    c.no_connect(j, "7")
-    d.R(330, blk, "ETH_LINK_K", "ETH_LINK", tol="5%")
-    d.R(330, blk, "ETH_ACT_K", "ETH_ACT", tol="5%")
-    c.connect("ETH_LINK_K", (j, "10"))
-    c.connect("ETH_ACT_K", (j, "11"))
-    cap = d.C(1e-9, blk, "ETH_SHIELD", "GND")
-    c.parts[cap].footprint = "Capacitor_SMD:C_1206_3216Metric"
-    c.parts[cap].fields["Voltage"] = "2kV"
-    c.flag_nets.add("ETH_SHIELD")
-    side = opts.get("edge", "left")
-    d.edge_parts[j] = side
-    d.note(blk, f"{j} HR911105A MagJack on the {side} edge: transformer, 75R Bob-Smith network, 1000pF "
-                "and LEDs inside (green = link, yellow = activity, active low through 330R)")
+    _eth_jack(d, blk, rail, ("ETH_RD_P", "ETH_RD_N"), "ETH_CT", rail,
+              {"9": rail, "10": "ETH_LINK_K", "12": rail, "11": "ETH_ACT_K"},
+              [(330, "ETH_LINK_K", "ETH_LINK"), (330, "ETH_ACT_K", "ETH_ACT")],
+              "green = link, yellow = activity, active low through 330R")
     d.note(blk, f"{fb}: ferrite bead from {rail} to {arail} (analog supply, as in WIZnet's reference); "
                 "AVDD: 6 x 100n + 10u, VDD: 10u + 100n")
     d.note(blk, "EXRES1 12.4k 1%, TOCAP 4.7u, 1V2O 10n; 25 MHz crystal (<= 50 ppm) with 18p + 18p and 1M")
     d.note(blk, "ETH_TX/ETH_RX/ETH_RD: 100 ohm pairs, equal length; no planes under the jack and "
                 "magnetics; shield to chassis, 1nF/2kV to GND")
-    d.interfaces.setdefault("ETH", {})["controller"] = ref
-    d.no_plane_under.append(j)
     if d.mcu:
-        pins = assign_pins(d, ["SPI{n}_SCK", "SPI{n}_MISO", "SPI{n}_MOSI"], "Ethernet SPI")
-        for net, key in (("ETH_SCK", "_SCK"), ("ETH_MISO", "_MISO"), ("ETH_MOSI", "_MOSI")):
-            mcu_connect(d, net, *pins[next(k for k in pins if k.endswith(key))])
-        for net in ("ETH_CS", "ETH_INT", "ETH_RST"):
-            free_gpio(d, net)
+        _eth_spi(d, blk, rail, "W5500", ("ETH_RST", "ETH_INT", "ETH_CS"), "mode 0/3, up to 80 MHz")
+
+
+def _eth_enc28j60(d: Design, ref: str, blk: str, rail: str) -> None:
+    """Microchip ENC28J60 (SPI, 10BASE-T MAC + PHY), wired as datasheet DS39662E Figure 2-4 with
+    silicon errata DS80349 (RBIAS for revisions B5/B7, a resistor across each LED)."""
+    c = d.circ
+    sym = c.lib().get(c.parts[ref].lib_id)
+    nets = {"TPOUT+": "ETH_TX_P", "TPOUT-": "ETH_TX_N", "TPIN+": "ETH_RX_P", "TPIN-": "ETH_RX_N",
+            "VCAP": "ETH_VCAP", "RBIAS": "ETH_RBIAS", "OSC1": "ETH_XI", "OSC2": "ETH_XO", "CS": "ETH_CS",
+            "SCK": "ETH_SCK", "SO": "ETH_MISO", "SI": "ETH_MOSI", "INT": "ETH_INT", "RESET": "ETH_RST",
+            "LEDA": "ETH_LEDA", "LEDB": "ETH_LEDB"}
+    vdd = 0
+    for p in sym.pins:
+        name = _pin_name(p.name)
+        if GROUND_PIN.match(name) or name.startswith("VSS"):       # VSS, VSSRX, VSSTX, VSSPLL, VSSOSC
+            c.connect("GND", (ref, p.number))
+        elif name.startswith("VDD"):                               # VDD, VDDTX, VDDRX, VDDPLL, VDDOSC
+            c.connect(rail, (ref, p.number))
+            vdd += 1
+        elif name in nets:
+            c.connect(nets[name], (ref, p.number))
+        else:                                                      # CLKOUT, WOL, NC (reserved: open)
+            c.no_connect(ref, p.number)
+    for _ in range(vdd):
+        d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+    d.C(10e-6, blk, rail, "GND", voltage=d.rating(rail))
+    d.C(10e-6, blk, "ETH_VCAP", "GND", voltage=10)
+    d.R(2.32e3, blk, "ETH_RBIAS", "GND", tol="1%")
+    cap = _load_caps(18.0)
+    _eth_crystal(d, blk, "ETH_XI", "ETH_XO")
+    # line side (Figure 2-4): TPOUT+/- 49.9R 1% to the TX centre tap, fed from the rail through a
+    # ferrite bead (>= 80 mA) with 100n; TPIN+/- 49.9R 1% to a node with 100n, the RX centre tap on it
+    fb = _eth_bead(d, blk, rail, "ETH_CT")
+    d.C(100e-9, blk, "ETH_CT", "GND", voltage=d.rating(rail))
+    d.R(49.9, blk, "ETH_TX_P", "ETH_CT")
+    d.R(49.9, blk, "ETH_TX_N", "ETH_CT")
+    d.R(49.9, blk, "ETH_RX_P", "ETH_RXT")
+    d.R(49.9, blk, "ETH_RX_N", "ETH_RXT")
+    d.C(100e-9, blk, "ETH_RXT", "GND", voltage=d.rating(rail))
+    # LEDs sourced by the pins (the pin drives the anode): LEDB sourcing resets the PHY to half
+    # duplex, which is what an auto-negotiating switch detects (the ENC28J60 cannot negotiate);
+    # 10k across each LED makes the reset-time polarity detection reliable (errata 16)
+    _eth_jack(d, blk, rail, ("ETH_RX_P", "ETH_RX_N"), "ETH_CT", "ETH_RXT",
+              {"9": "ETH_LEDA_A", "10": "GND", "12": "ETH_LEDB_A", "11": "GND"},
+              [(330, "ETH_LEDA", "ETH_LEDA_A"), (10e3, "ETH_LEDA_A", "GND"),
+               (330, "ETH_LEDB", "ETH_LEDB_A"), (10e3, "ETH_LEDB_A", "GND")],
+              "green = LEDA, link; yellow = LEDB, receive activity (PHLCON reset value); "
+              "sourced through 330R, 10k across each LED")
+    d.note(blk, f"VDD, VDDTX, VDDRX, VDDPLL, VDDOSC: 100n each at the pins + 10u; VCAP 10u low-ESR ceramic "
+                "(internal 2.5 V regulator, no other load)")
+    d.note(blk, f"RBIAS 2.32k 1% close to the chip, no signal traces beside it (silicon B5/B7; B1/B4 need "
+                f"2.7k, errata 8); 25 MHz parallel-resonant crystal with {fmt(cap, 'C')} + {fmt(cap, 'C')}")
+    d.note(blk, f"{fb}: ferrite bead to the TX centre tap (TPOUT sinks current continuously: rated >= 80 mA); "
+                "TPOUT/TPIN 49.9R 1%; ETH_TX/ETH_RX 100 ohm pairs, short; no common-mode choke between "
+                "TPOUT and the transformer")
+    d.note(blk, "10BASE-T only, no duplex negotiation: LEDB wired for half duplex (PHCON1.PDPXMD = 0); "
+                "set MACON3.FULDPX to match; up to 180 mA while transmitting")
+    if d.mcu:
+        _eth_spi(d, blk, rail, "ENC28J60", ("ETH_RST", "ETH_CS"),
+                 "mode 0, 8..20 MHz; INT is a push-pull output, RESET and CS also have weak internal pull-ups")
+
+
+RMII = [("ETH_REF_CLK", "ETH_REF_CLK"), ("ETH_MDIO", "ETH_MDIO"), ("ETH_MDC", "ETH_MDC"),
+        ("ETH_CRS_DV", "ETH_CRS_DV"), ("ETH_RXD0", "ETH_RXD0"), ("ETH_RXD1", "ETH_RXD1"),
+        ("ETH_TX_EN", "ETH_TX_EN"), ("ETH_TXD0", "ETH_TXD0"), ("ETH_TXD1", "ETH_TXD1")]
+
+
+def _eth_lan8720(d: Design, ref: str, blk: str, rail: str) -> None:
+    """Microchip (SMSC) LAN8720A RMII 10/100 PHY, wired as its datasheet (rev 1.4): internal 1.2 V
+    regulator, REF_CLK Out mode (25 MHz crystal, 50 MHz REFCLKO to the MAC), Figure 3.18 line side."""
+    c = d.circ
+    if d.mcu and "ETH_REF_CLK" not in mcu_functions(d):
+        raise DesignError(f"{ref} {c.parts[ref].value} is an RMII PHY and {c.parts[d.mcu].value} has no Ethernet "
+                          "MAC; use an MCU with one (STM32F407/F429/F767/H7) or an SPI controller (W5500, "
+                          "ENC28J60)")
+    sym = c.lib().get(c.parts[ref].lib_id)
+    nets = {"TXP": "ETH_TX_P", "TXN": "ETH_TX_N", "RXP": "ETH_RX_P", "RXN": "ETH_RX_N", "RBIAS": "ETH_RBIAS",
+            "VDDCR": "ETH_VDDCR", "XTAL1/CLKIN": "ETH_XI", "XTAL2": "ETH_XO", "LED1/REGOFF": "ETH_LED1",
+            "LED2/INTSEL": "ETH_LED2", "RXD0/MODE0": "ETH_RXD0", "RXD1/MODE1": "ETH_RXD1",
+            "CRS_DV/MODE2": "ETH_CRS_DV", "MDIO": "ETH_MDIO", "MDC": "ETH_MDC", "INT/REFCLKO": "ETH_REFCLKO",
+            "RST": "ETH_RST", "TXEN": "ETH_TX_EN", "TXD0": "ETH_TXD0", "TXD1": "ETH_TXD1"}
+    sup = []
+    for p in sym.pins:
+        name = _pin_name(p.name)
+        if GROUND_PIN.match(name):
+            c.connect("GND", (ref, p.number))
+        elif name in ("VDD1A", "VDD2A", "VDDIO"):
+            c.connect(rail, (ref, p.number))
+            sup.append(name)
+        elif name in nets:
+            c.connect(nets[name], (ref, p.number))
+        else:                                       # RXER/PHYAD0: internal pull-down, PHY address 0
+            c.no_connect(ref, p.number)
+    for _ in sup:
+        d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+    d.C(1e-6, blk, rail, "GND", voltage=d.rating(rail))
+    d.C(10e-6, blk, rail, "GND", voltage=d.rating(rail))
+    d.C(1e-6, blk, "ETH_VDDCR", "GND", voltage=10)
+    d.C(470e-12, blk, "ETH_VDDCR", "GND", voltage=50)
+    d.circ.flag_nets.add("ETH_VDDCR")      # fed by the PHY's own 1.2 V regulator: a power flag for ERC
+    d.R(12.1e3, blk, "ETH_RBIAS", "GND", tol="1%")
+    cap = _load_caps(18.0)
+    _eth_crystal(d, blk, "ETH_XI", "ETH_XO")
+    d.R(10e3, blk, "ETH_LED2", "GND", tol="5%")          # nINTSEL = 0: REF_CLK Out, LED2 active high
+    d.R(22, blk, "ETH_REFCLKO", "ETH_REF_CLK", tol="5%")  # source termination of the 50 MHz clock
+    # line side (Figure 3.18): all four lines 49.9R to a node fed from the rail through a ferrite
+    # bead; both transformer centre taps on that node, bypassed
+    fb = _eth_bead(d, blk, rail, "ETH_CT")
+    for n in ("ETH_TX_P", "ETH_TX_N", "ETH_RX_P", "ETH_RX_N"):
+        d.R(49.9, blk, n, "ETH_CT")
+    d.C(100e-9, blk, "ETH_CT", "GND", voltage=d.rating(rail))
+    _eth_jack(d, blk, rail, ("ETH_RX_P", "ETH_RX_N"), "ETH_CT", "ETH_CT",
+              {"9": "ETH_LED1_A", "10": "GND", "12": "ETH_LED2_A", "11": "GND"},
+              [(270, "ETH_LED1", "ETH_LED1_A"), (270, "ETH_LED2", "ETH_LED2_A")],
+              "green = LED1, link/activity; yellow = LED2, 100 Mbit/s; active high through 270R")
+    d.R(1.5e3, blk, "ETH_MDIO", rail, tol="5%")          # MDIO is open drain (IEEE 802.3 22.2.4.5)
+    d.note(blk, "VDD1A, VDD2A, VDDIO: 100n each at the pins + 1u + 10u; VDDCR (internal 1.2 V regulator, "
+                "REGOFF = 0 by LED1's internal pull-down): 1u + 470p")
+    d.note(blk, f"RBIAS 12.1k 1%; 25 MHz crystal with {fmt(cap, 'C')} + {fmt(cap, 'C')}; LED2/nINTSEL 10k to GND "
+                "selects REF_CLK Out: REFCLKO (50 MHz) through 22R at the PHY to the MAC's REF_CLK")
+    d.note(blk, f"{fb}: ferrite bead to the 49.9R terminations and transformer centre taps; ETH_TX/ETH_RX "
+                "100 ohm pairs")
+    d.note(blk, "RMII: REF_CLK, CRS_DV, RXD0/1, TX_EN, TXD0/1 short and on one layer over GND; MDIO 1.5k "
+                "pull-up; MODE[2:0] straps (internal pull-ups, all capable with auto-negotiation) are read "
+                "from the RXD/CRS_DV pins, so the MCU must leave them undriven during reset")
+    d.interfaces.setdefault("ETH", {})["rmii"] = True
+    if d.mcu:
+        pins = assign_pins(d, [f for f, _n in RMII], "RMII")
+        for f, net in RMII:
+            mcu_connect(d, net, *pins[f])
+        free_gpio(d, "ETH_RST")
         d.R(10e3, blk, "ETH_RST", rail, tol="5%")
-        d.R(10e3, blk, "ETH_INT", rail, tol="5%")
-        d.R(10e3, blk, "ETH_CS", rail, tol="5%")
-        d.note(blk, "SPI to the MCU (mode 0/3, up to 80 MHz); CS, INT and RESET on GPIOs with 10k "
-                    "pull-ups (W5500 stays deselected and out of reset while the MCU boots)")
+        d.note(blk, "nRST on a GPIO with a 10k pull-up: hold low >= 100 us, release >= 25 ms after power-up "
+                    "(a hardware reset after power-up is required)")
+
+
+ETH_CHIPS = [(re.compile(r"^W5500", re.I), _eth_w5500), (re.compile(r"^ENC28J60", re.I), _eth_enc28j60),
+             (re.compile(r"^LAN8720", re.I), _eth_lan8720)]
+
+
+def recipe_ethernet(d: Design, ref: str, entry: dict) -> None:
+    """Ethernet: the controller or PHY with its datasheet's reference circuit and an HR911105A MagJack."""
+    c = d.circ
+    value = c.parts[ref].value
+    fn = next((f for pat, f in ETH_CHIPS if pat.match(value)), None)
+    if fn is None:
+        raise DesignError(f"{ref} {value}: the Ethernet recipe covers W5500, ENC28J60 (SPI) and LAN8720A "
+                          "(RMII); for other chips connect the pins in 'connections:'")
+    rail = entry.get("supply") or d.interfaces.get("mcu", {}).get("rail", "+3V3")
+    fn(d, ref, c.parts[ref].block, rail)
+    d.interfaces.setdefault("ETH", {})["controller"] = ref
 
 
 def recipe_generic(d: Design, ref: str, entry: dict) -> None:

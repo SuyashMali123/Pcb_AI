@@ -32,6 +32,10 @@ DEFAULT_CAN = "SN65HVD230"          # 3.3 V CAN transceiver, up to 1 Mbit/s (cla
 DEFAULT_CAN_FD = "TJA1051T-3"       # CAN FD up to 5 Mbit/s, needs 5 V + VIO
 DEFAULT_RS485 = "MAX3485"           # 3.3 V RS-485, 10 Mbit/s
 DEFAULT_ETH = "W5500"               # SPI Ethernet controller: MAC + 10/100 PHY + TCP/IP, 3.3 V
+DEFAULT_RMII_PHY = "LAN8720A"       # RMII 10/100 PHY for an MCU with an Ethernet MAC
+# bare names without a package, as people write them -> an orderable part with a KiCad symbol
+ALIASES = {"ENC28J60": "ENC28J60-I/SO", "LAN8720": "LAN8720A", "LAN8720AI": "LAN8720AI-CP"}
+ETH_PHY_SYM = re.compile(r"LAN87|KSZ80|DP838", re.I)
 LDO_FOOTPRINT = "Package_TO_SOT_SMD:SOT-23-5"
 NOT_PARTS = {"USB2", "USB3", "I2C", "I3C", "SPI", "UART", "SWD", "JTAG", "M2", "M3", "M4", "M25", "IPC2221",
              "FR4", "ENIG", "HASL", "RS485", "RS232", "CAN", "LIN", "0402", "0603", "0805", "1206", "JLCPCB",
@@ -81,6 +85,8 @@ def role_for(lib: str, sym: str, text: str, mpn: str) -> tuple[str, str | None]:
         return "CAN transceiver", None
     if lib == "Interface_UART" and re.search(r"485|THVD14|ISL3|SP348|ADM348|LTC285", sym.upper()):
         return "RS-485 transceiver", None
+    if lib == "Interface_Ethernet":
+        return ("Ethernet PHY" if ETH_PHY_SYM.search(sym) else "Ethernet controller"), None
     return lib.replace("_", " "), None
 
 
@@ -148,6 +154,9 @@ def parse_request(text: str, name: str | None = None) -> Request:
                 or re.fullmatch(r"[A-Z]{1,2}\d{1,2}", key) or len(key) < 4:
             continue
         seen.add(key)
+        if key in ALIASES:
+            req.notes.append(f"{tok} taken as {ALIASES[key]}; give the full part number for another package")
+            tok = ALIASES[key]
         hits = find_symbol(tok)
         if not hits:
             req.unknown.append(f"{tok}: not in KiCad's libraries; make it first with "
@@ -180,6 +189,11 @@ def parse_request(text: str, name: str | None = None) -> Request:
         e = add("U", DEFAULT_RS485, "RS-485 transceiver")
         req.notes.append(f"{e['ref']}: RS-485 transceiver {DEFAULT_RS485} (3.3 V, 10 Mbit/s, DE from the USART), "
                          "bus terminal, ESD clamp and 120R termination")
+    if has(r"\brmii\b") and "ethernet" not in roles:
+        e = add("U", DEFAULT_RMII_PHY, "Ethernet PHY")
+        req.notes.append(f"{e['ref']}: RMII PHY {DEFAULT_RMII_PHY} (10/100, auto-MDIX) to the MCU's Ethernet MAC, "
+                         "25 MHz crystal with the 50 MHz REF_CLK from the PHY, HR911105A MagJack")
+        roles = " ".join(p["role"].lower() for p in parts)
     if has(r"ethernet|\brj.?45\b|\blan\b|10/100") and "ethernet" not in roles:
         e = add("U", DEFAULT_ETH, "Ethernet controller")
         req.notes.append(f"{e['ref']}: Ethernet {DEFAULT_ETH} over SPI (10/100, hardware TCP/IP) with an HR911105A "
@@ -249,7 +263,7 @@ def parse_request(text: str, name: str | None = None) -> Request:
     if any(p["role"] == "RS-485 transceiver" for p in parts):
         ifaces.append({"type": "RS485", "termination": not has(r"no termination|without termination"),
                        "edge": "right" if any(p["role"] == "CAN transceiver" for p in parts) else "bottom"})
-    if any(p["role"] == "Ethernet controller" for p in parts):
+    if any(p["role"] in ("Ethernet controller", "Ethernet PHY") for p in parts):
         used = {i.get("edge") for i in ifaces}
         ifaces.append({"type": "ETHERNET", "edge": next(e for e in ("left", "right", "bottom") if e not in used)})
     spec["interfaces"] = ifaces
@@ -272,6 +286,7 @@ def parse_request(text: str, name: str | None = None) -> Request:
                              "be wired, add `connections:` for the rest")
     # nothing part-number-like may vanish: each token is a part, a known non-part, or reported
     used = {p["mpn"].upper() for p in parts} | {u.split(":")[0].upper() for u in req.unknown}
+    used |= {k for k, v in ALIASES.items() if v.upper() in used}
     for tok in MPN_RE.findall(t):
         k = tok.upper()
         if k not in used and k not in NOT_PARTS and not re.fullmatch(r"\d+(\.\d+)?[A-Z]{0,3}|[A-Z]{1,2}\d{1,2}", k) \

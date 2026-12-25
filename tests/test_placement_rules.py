@@ -203,5 +203,43 @@ class TestSeriesPairs(unittest.TestCase):
         self.assertEqual(pl.pin_spots(pl.parts["C1"], [((-4.0, 1.0), "1", 1.0)], ["U1"]), [])   # not a decap target
 
 
+class TestEscapeBands(unittest.TestCase):
+    """Crowded placement keeps the way out of each fine-pitch pin free of other nets' parts."""
+    def _placer(self):
+        b = _import("board")
+
+        class U(_FakePart):                    # three pins on the left side, 0.5 mm pitch, pointing left
+            def pad(self, num, x=None, y=None, rot=None):
+                return self.geo[0][1][num]
+
+            def center(self, x=None, y=None, rot=None):
+                return (0.0, 0.0)
+        u = U("U1", n=48)
+        u.geo = {r: (None, {"1": (-4.0, -0.5), "2": (-4.0, 0.0), "3": (-4.0, 0.5)}) for r in (0, 90, 180, 270)}
+        u.pext = {r: {n: (0.44, 0.125) for n in "123"} for r in (0, 90, 180, 270)}
+        pl = b.Placer.__new__(b.Placer)
+        pl.plan = {"rules": {"track": 0.2, "clearance": 0.15}}
+        pl.parts = {"U1": u}
+        pl.pad_net = {("U1", "1"): "A", ("U1", "2"): "B", ("U1", "3"): "GND"}
+        return b, pl
+
+    def test_band_per_other_signal_pin(self):
+        b, pl = self._placer()
+        (whole, bands), = pl.escape_bands({"A"})
+        self.assertEqual(len(bands), 1)                      # A is the part's own net, GND has its via
+        x0, y0, x1, y1 = bands[0]
+        self.assertAlmostEqual(x1, -4.44)                    # from the pad tip
+        self.assertAlmostEqual(x0, -4.44 - b.ESCAPE_PLACE_MM)
+        self.assertAlmostEqual(y1 - y0, 2 * (0.1 + 0.15))    # a track and its clearance each side
+
+    def test_decap_may_sit_on_its_own_pin(self):
+        b, pl = self._placer()
+        (_w, (band,)), = pl.escape_bands({"A"}, narrow=True)
+        cap = (-6.0, -0.5 - 0.28, -5.0, -0.5 + 0.28)         # 0402 (pads 0.56 across) in line with pin 1
+        self.assertFalse(b.overlaps(cap, band, 0.0))         # fits beside pin 2's band at 0.5 mm pitch
+        (_w, (wide,)), = pl.escape_bands({"A"})
+        self.assertTrue(b.overlaps(cap, wide, 0.0))          # any other part keeps the full clearance
+
+
 if __name__ == "__main__":
     unittest.main()

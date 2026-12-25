@@ -1,4 +1,4 @@
-"""Ethernet (W5500 + MagJack), differential pairs found by name, series parts on a pair."""
+"""Ethernet (W5500, ENC28J60, LAN8720A + MagJack), differential pairs found by name."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,6 +97,152 @@ class TestEthernetDesign(unittest.TestCase):
             self.assertEqual(got[(f"ETH_{line}_P", f"ETH_{line}_N")], "ETH")
 
 
+def _spec(name, mcu, chip, role):
+    return {
+        "name": name,
+        "board": {"layers": 4, "size_mm": [70, 55]},
+        "fab": "jlcpcb_4layer",
+        "power": {"input": "USB-C 5 V, sink only", "rails": [{"name": "+3V3", "voltage": 3.3, "current_a": 0.6}]},
+        "parts": [
+            {"ref": "U1", "mpn": mcu, "role": "MCU"},
+            {"ref": "U2", "mpn": "TPS62130", "role": "3.3 V buck"},
+            {"ref": "J1", "mpn": "USB4105-GF-A", "role": "USB-C receptacle"},
+            {"ref": "U3", "mpn": chip, "role": role},
+        ],
+        "interfaces": [{"type": "SWD", "connector": "TC2030"}, {"type": "Ethernet", "edge": "left"}],
+        "constraints": {"passive_size": "0402", "connectors_on_edge": ["J1"]},
+    }
+
+
+def _between(c):
+    vals = {r: p.value for r, p in c.parts.items()}
+
+    def f(a, b):
+        return sorted(vals[r] for r, p in c.parts.items() if r[0] in "RCL" and
+                      {n for n, pins in c.nets.items() for ref, _ in pins if ref == r} == {a, b})
+    return f
+
+
+def _check_schematic(tc, circ, name):
+    """ERC without errors, and the schematic's own netlist is the circuit's."""
+    from pcbai.kicad import kicad_cli_command
+    if not kicad_cli_command():
+        tc.skipTest("kicad-cli not installed")
+    from pcbai.schematic import compare_netlists, export_netlist, run_erc, write_schematic
+    build = Path(__file__).resolve().parents[1] / "build"
+    build.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=build) as tmp:
+        sch = write_schematic(circ, Path(tmp) / f"{name}.kicad_sch")
+        violations, _ = run_erc(sch)
+        tc.assertEqual([v for v in violations if v["severity"] == "error"], [])
+        tc.assertEqual(compare_netlists(circ, export_netlist(sch)), [])
+
+
+class TestMicrochipNames(unittest.TestCase):
+    def test_grade_and_package(self):
+        from pcbai.kicadlib import _microchip_form
+        self.assertEqual(_microchip_form("ENC28J60-I/SS"), "ENC28J60-SS")
+        self.assertEqual(_microchip_form("ENC28J60T-I/SO"), "ENC28J60T-SO")
+        self.assertEqual(_microchip_form("ENC28J60/SP"), "ENC28J60-SP")
+        self.assertEqual(_microchip_form("STM32F407VGT6"), "")
+
+    @unittest.skipUnless(HAVE_LIBS, "KiCad libraries not installed")
+    def test_symbols_found(self):
+        from pcbai.kicadlib import find_symbol
+        self.assertEqual(find_symbol("ENC28J60-I/SS")[0][1], "Interface_Ethernet:ENC28J60x-SS")
+        self.assertEqual(find_symbol("LAN8720A-CP-TR")[0][1], "Interface_Ethernet:LAN8720A")
+
+
+@unittest.skipUnless(HAVE_LIBS, "KiCad libraries not installed")
+class TestEnc28j60Design(unittest.TestCase):
+    """Microchip DS39662E figure 2-4 with the errata (DS80349) LED note."""
+    @classmethod
+    def setUpClass(cls):
+        from pcbai.design import build_circuit
+        cls.d = build_circuit(_spec("enc_node", "STM32G0B1CBT6", "ENC28J60-I/SO", "Ethernet controller"))
+
+    def test_reference_values(self):
+        b = _between(self.d.circ)
+        self.assertEqual(b("ETH_RBIAS", "GND"), ["2.32k"])        # rev B5/B7
+        self.assertEqual(b("ETH_VCAP", "GND"), ["10u"])
+        self.assertEqual(b("ETH_XI", "GND"), ["27p"])            # 18 pF crystal: 2 x (18 - 4) pF
+        self.assertEqual(b("ETH_CT", "ETH_TX_P"), ["49.9"])
+        self.assertEqual(b("ETH_RXT", "ETH_RX_N"), ["49.9"])
+        self.assertEqual(b("ETH_RXT", "GND"), ["100n"])
+        self.assertEqual(b("ETH_LEDA_A", "GND"), ["10k"])         # errata: keeps the LED pin's level
+        self.assertEqual(b("+3V3", "ETH_CS"), ["10k"])
+
+    def test_supplies_and_spi(self):
+        c = self.d.circ
+        for pin in ("15", "19", "20", "25", "28"):
+            self.assertIn(("U3", pin), c.nets["+3V3"])
+        caps = [r for r, p in c.parts.items() if r[0] == "C" and p.value == "100n" and
+                {n for n, pins in c.nets.items() for ref, _ in pins if ref == r} == {"+3V3", "GND"}]
+        self.assertGreaterEqual(len(caps), 5 + 1)                # one per ENC28J60 VDD pin, plus the MCU's
+        for net in ("ETH_SCK", "ETH_MISO", "ETH_MOSI", "ETH_CS", "ETH_INT", "ETH_RST"):
+            self.assertTrue(any(ref == "U1" for ref, _ in c.nets[net]), net)
+
+    def test_schematic_matches_circuit(self):
+        _check_schematic(self, self.d.circ, "enc_node")
+
+
+@unittest.skipUnless(HAVE_LIBS, "KiCad libraries not installed")
+class TestLan8720Design(unittest.TestCase):
+    """Microchip LAN8720A data sheet rev 1.4: RMII, REF_CLK out, active-high LEDs."""
+    @classmethod
+    def setUpClass(cls):
+        from pcbai.design import build_circuit
+        cls.d = build_circuit(_spec("lan_node", "STM32F407VGT6", "LAN8720A-CP-TR", "Ethernet PHY"))
+
+    def test_reference_values(self):
+        b = _between(self.d.circ)
+        self.assertEqual(b("ETH_RBIAS", "GND"), ["12.1k"])
+        self.assertEqual(b("ETH_VDDCR", "GND"), ["1u", "470p"])
+        self.assertEqual(b("ETH_LED2", "GND"), ["10k"])           # nINTSEL strap: REF_CLK out
+        self.assertEqual(b("ETH_REFCLKO", "ETH_REF_CLK"), ["22"])
+        self.assertEqual(b("+3V3", "ETH_MDIO"), ["1.5k"])
+        for line in ("TX_P", "TX_N", "RX_P", "RX_N"):
+            self.assertEqual(b("ETH_CT", f"ETH_{line}"), ["49.9"])
+
+    def test_rmii_to_the_mcu(self):
+        c = self.d.circ
+        self.assertTrue(self.d.interfaces["ETH"]["rmii"])
+        alts = c.parts["U1"].alternates
+        for net in ("ETH_REF_CLK", "ETH_CRS_DV", "ETH_TX_EN", "ETH_TXD0", "ETH_TXD1", "ETH_RXD0", "ETH_RXD1",
+                    "ETH_MDIO", "ETH_MDC"):
+            pin = next((pin for ref, pin in c.nets[net] if ref == "U1"), None)
+            self.assertIsNotNone(pin, net)
+            self.assertIn(net.split("_", 1)[1].replace("REF_CLK", "REF_CLK"), alts.get(pin, ""), net)
+        self.assertIn(("U3", "6"), c.nets["ETH_VDDCR"])           # the core regulator is not on +3V3
+
+    def test_mcu_core_regulator_pins(self):
+        c = self.d.circ
+        b = _between(c)
+        self.assertEqual(b("VCAP1", "GND"), ["2.2u"])              # ST AN4488: 2.2 uF per VCAP pin
+        self.assertEqual(b("VCAP2", "GND"), ["2.2u"])
+        boot0 = next(n for n, pins in c.nets.items() for ref, pin in pins
+                     if ref == "U1" and pin == "94")               # LQFP100 BOOT0
+        self.assertEqual(_between(c)(boot0, "GND"), ["10k"])
+
+    def test_schematic_matches_circuit(self):
+        _check_schematic(self, self.d.circ, "lan_node")            # VDDCR stays apart from +3V3
+
+    def test_needs_rmii_clock_on_the_mcu(self):
+        from pcbai.design import DesignError, build_circuit
+        with self.assertRaises(DesignError):
+            build_circuit(_spec("lan_g0", "STM32G0B1CBT6", "LAN8720A-CP-TR", "Ethernet PHY"))
+
+
+@unittest.skipUnless(HAVE_LIBS, "KiCad libraries not installed")
+class TestSharedFunctionNames(unittest.TestCase):
+    def test_f4_swd_names(self):
+        from pcbai.design import build_circuit, mcu_functions
+        d = build_circuit(_spec("lan_node", "STM32F407VGT6", "LAN8720A-CP-TR", "Ethernet PHY"))
+        f = mcu_functions(d)
+        self.assertEqual(f["SYS_SWDIO"], f["SYS_JTMS"])            # 'SYS_JTMS-SWDIO' answers to both
+        self.assertEqual(f["SYS_SWCLK"], f["SYS_JTCK"])
+
+
 @unittest.skipUnless(HAVE_LIBS, "KiCad libraries not installed")
 class TestEthernetRequest(unittest.TestCase):
     def test_words_add_the_controller(self):
@@ -106,6 +252,21 @@ class TestEthernetRequest(unittest.TestCase):
         self.assertEqual(roles["Ethernet controller"], "W5500")
         self.assertIn({"type": "ETHERNET", "edge": "left"}, r.spec["interfaces"])
         self.assertFalse([n for n in r.notes if "no recipe" in n])
+
+    def test_other_chips_by_name(self):
+        from pcbai.request import parse_request
+        r = parse_request("4 layer 60x50 board, STM32G0B1CBT6, USB-C power, ENC28J60 Ethernet")
+        roles = {p["role"]: p["mpn"] for p in r.spec["parts"]}
+        self.assertEqual(roles["Ethernet controller"], "ENC28J60-I/SO")
+        self.assertNotIn("W5500", roles.values())
+        self.assertTrue([n for n in r.notes if "ENC28J60-I/SO" in n])
+        r = parse_request("4 layer 70x55 board, STM32F407VGT6, USB-C power, LAN8720 Ethernet")
+        roles = {p["role"]: p["mpn"] for p in r.spec["parts"]}
+        self.assertEqual(roles["Ethernet PHY"], "LAN8720A")
+        r = parse_request("4 layer 70x55 board, STM32F407VGT6, USB-C power, Ethernet over RMII")
+        roles = {p["role"]: p["mpn"] for p in r.spec["parts"]}
+        self.assertEqual(roles["Ethernet PHY"], "LAN8720A")
+        self.assertIn({"type": "ETHERNET", "edge": "left"}, r.spec["interfaces"])
 
 
 if __name__ == "__main__":

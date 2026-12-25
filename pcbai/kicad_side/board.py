@@ -43,6 +43,9 @@ GROUND = {"GND", "GNDA", "GNDD", "GNDPWR"}
 COURTYARD_MARGIN = 0.2  # mm a courtyard extends past the copper, at least (IPC nominal 0.25)
 FINE_PITCH = 0.65        # mm between pad centres: a fine-pitch IC (QFN/QFP/TSSOP)
 SUPPLY_STUB_MM = 0.6     # mm a fine-pitch supply pin's escape stub reaches past the pad tip
+ESCAPE_BAND_MM = 1.0     # mm past a fine-pitch signal pin's tip kept free of other nets' plane vias
+ESCAPE_PLACE_MM = 1.6    # mm past it kept free of other nets' parts: beyond the first ring of parts
+ALIGN_SLACK_MM = 0.05    # mm a decoupling capacitor may come into a neighbour pin's escape band
 LANE_MM = 2.5         # how far in front of an IC's pair pins other parts stay clear
 LANE_COST = 15.0      # placement cost of a part sitting in such a lane (mm of extra distance)
 
@@ -93,6 +96,7 @@ class Part:
         self.ref, self.fp, self.block = ref, fp, block
         self.geo: dict[int, tuple[tuple[float, float, float, float], dict[str, tuple[float, float]]]] = {}
         self.outer: dict[int, tuple[float, float, float, float]] = {}
+        self.pext: dict[int, dict[str, tuple[float, float]]] = {}      # pad half sizes per rotation
         for rot in (0, 90, 180, 270):
             fp.SetPosition(pcbnew.VECTOR2I(0, 0))
             fp.SetOrientationDegrees(rot)
@@ -102,10 +106,14 @@ class Part:
             bb = cy.BBox() if cy.OutlineCount() else fp.GetBoundingBox(False)
             box = (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
             pads: dict[str, tuple[float, float]] = {}
+            ext: dict[str, tuple[float, float]] = {}
             for pad in fp.Pads():
-                if pad.GetNumber():
-                    pads.setdefault(pad.GetNumber(), (mm(pad.GetPosition().x), mm(pad.GetPosition().y)))
+                if pad.GetNumber() and pad.GetNumber() not in pads:
+                    pads[pad.GetNumber()] = (mm(pad.GetPosition().x), mm(pad.GetPosition().y))
+                    pb = pad.GetBoundingBox()
+                    ext[pad.GetNumber()] = (mm(pb.GetWidth()) / 2, mm(pb.GetHeight()) / 2)
             self.geo[rot] = (box, pads)
+            self.pext[rot] = ext
             sx = [box]                         # courtyard and silkscreen: what must stay on the board
             for g in fp.GraphicalItems():
                 if g.GetLayer() in (pcbnew.F_SilkS, pcbnew.B_SilkS) and not isinstance(g, pcbnew.PCB_TEXT):
@@ -123,6 +131,17 @@ class Part:
         y = self.y if y is None else y
         (x0, y0, x1, y1), _ = self.geo[self.rot if rot is None else rot]
         return (x + x0, y + y0, x + x1, y + y1)
+
+    def copper(self, x: float | None = None, y: float | None = None, rot: int | None = None):
+        """The box around the part's pads (its copper), at a position."""
+        r = self.rot if rot is None else rot
+        x = self.x if x is None else x
+        y = self.y if y is None else y
+        pads, ext = self.geo[r][1], self.pext.get(r, {})
+        if not ext:
+            return _copper(self.box(x, y, r))
+        return (x + min(pads[n][0] - ext[n][0] for n in ext), y + min(pads[n][1] - ext[n][1] for n in ext),
+                x + max(pads[n][0] + ext[n][0] for n in ext), y + max(pads[n][1] + ext[n][1] for n in ext))
 
     def center(self, x: float | None = None, y: float | None = None, rot: int | None = None):
         b = self.box(x, y, rot)
@@ -163,8 +182,14 @@ def inside(a, area) -> bool:
 # ----------------------------------------------------------------------------- placement
 
 class Placer:
+    # the crowded-IC rules (a second placement, tried when the first one does not route clean):
+    # small parts keep off fine-pitch pins' escapes, pull-ups go by their signal end alone, load
+    # capacitors sit at their crystal
+    crowded = False
+
     def __init__(self, plan: dict, parts: dict[str, Part], pad_net: dict[tuple[str, str], str]):
         b = plan["board"]
+        self.crowded = plan.get("placement") == "crowded"
         self.x0, self.y0 = 100.0, 100.0
         self.w, self.h = float(b["width"]), float(b["height"])
         e = float(b.get("edge_clearance", 0.5))
@@ -294,6 +319,10 @@ class Placer:
         my_nets = {self.pad_net.get((p.ref, q)) for q in p.geo[0][1]}
         # only a pair's series parts sit in its lane; terminations and stubs go beside it
         lanes = [ln for ln, nets in lanes if not (p.ref in self.mates and my_nets & nets)]
+        # a decoupling capacitor only stays off other pins' centre lines (their tracks can leave
+        # at 45 degrees past it); any other small part keeps their whole straight exit free
+        decap = p.ref.startswith("C") and p.n_pads == 2 and bool(my_nets & GROUND)
+        escapes = self.escape_bands(my_nets, lane_refs, narrow=decap) if p.n_pads <= 3 and self.crowded else []
         rots = (0, 90, 180, 270)
         step = GRID
         n = int(radius / step)
@@ -321,6 +350,10 @@ class Placer:
                 cost += 0.05 * (rot % 180 != 0)
                 if lanes:            # keep out of the lanes where other pairs leave an IC
                     cost += LANE_COST * sum(1 for ln in lanes if overlaps(_copper(box), ln, 0.0))
+                if escapes:          # and off the straight way out of other nets' fine-pitch pins
+                    cb = p.copper(x, y, rot)
+                    cost += LANE_COST * sum(1 for whole, bands in escapes if overlaps(cb, whole, 0.0)
+                                            for bd in bands if overlaps(cb, bd, 0.0))
                 if room:             # a channel for the pairs and their series parts
                     ab = room[0]
                     gap = max(ab[0] - box[2], box[0] - ab[2], ab[1] - box[3], box[1] - ab[3])
@@ -478,9 +511,20 @@ class Placer:
                             if math.hypot(m.pad(g)[0] - sx, m.pad(g)[1] - sy) < 4.0:
                                 targets.append((m.pad(g), other, 1.0))
                     elif others and net not in GROUND:
-                        m = self.parts[others[0]]
-                        q = next(q for q in m.geo[m.rot][1] if self.pad_net.get((others[0], q)) == net)
+                        # crowded placement: a part shared by an IC and a small part (a crystal's
+                        # load capacitor) sits at the small part, out of the IC's pin row
+                        who = min(others, key=lambda o: self.parts[o].n_pads) if self.crowded else others[0]
+                        m = self.parts[who]
+                        q = next(q for q in m.geo[m.rot][1] if self.pad_net.get((who, q)) == net)
                         targets.append((m.pad(q), num))
+            # a plane net is reached through the part's own via: only a decoupling capacitor is
+            # pulled to an IC's pin on it, a pull-up goes by its signal end alone
+            planes = set((self.plan.get("planes") or {}).values())
+            decap2 = r.startswith("C") and len(p.geo[0][1]) == 2 and self.nets_of(r) & GROUND
+            if self.crowded and planes and not decap2:
+                sig = [t for t in targets if self.pad_net.get((r, t[1])) not in planes]
+                if sig:
+                    targets = sig
             mate = self.mates.get(r)
             if mate and mate["mate"] in members:
                 # the other line's series part is down already: sit beside it, pin level with pin
@@ -497,6 +541,18 @@ class Placer:
                         and r.startswith("U"):
                     ap, an = self.pair_pads(anchor, dp, near)
                     ends.append(((a.pad(ap), a.pad(an), a.center()), (mine[dp["p"]], mine[dp["n"]])))
+            # a crystal keeps its two pins in the order of the IC pins they connect to: crossed,
+            # one line has to cut through the other's way out of the fine-pitch pin row
+            if r.startswith("Y") and p.n_pads <= 4:
+                sig = [(self.pad_net.get((r, q)), q) for q in p.geo[0][1]
+                       if self.pad_net.get((r, q)) and self.pad_net.get((r, q)) not in GROUND]
+                if len(sig) == 2:
+                    for m in members:
+                        mq = {self.pad_net.get((m, q)): q for q in self.parts[m].geo[self.parts[m].rot][1]}
+                        if sig[0][0] in mq and sig[1][0] in mq and self.parts[m].n_pads >= 8:
+                            mp = self.parts[m]
+                            ends.append(((mp.pad(mq[sig[0][0]]), mp.pad(mq[sig[1][0]]), mp.center()),
+                                         (sig[0][1], sig[1][1])))
             room = None
             if ends:
                 # pairs from this part to the anchor (a connector): their width plus room for
@@ -599,12 +655,72 @@ class Placer:
                 m = dp.get("w", 0.2) / 2 + float(self.plan.get("rules", {}).get("clearance", 0.15))
                 side = min((min(xs) - bx[0], "l"), (bx[2] - max(xs), "r"), (min(ys) - bx[1], "t"),
                            (bx[3] - max(ys), "b"))[1]          # the courtyard side the pins are on
-                out.append(({"l": (bx[0] - LANE_MM, min(ys) - m, min(xs), max(ys) + m),
-                             "r": (max(xs), min(ys) - m, bx[2] + LANE_MM, max(ys) + m),
-                             "t": (min(xs) - m, bx[1] - LANE_MM, max(xs) + m, min(ys)),
-                             "b": (min(xs) - m, max(ys), max(xs) + m, bx[3] + LANE_MM)}[side],
-                            {dp["p"], dp["n"]}))
+                lane = {"l": (bx[0] - LANE_MM, min(ys) - m, min(xs), max(ys) + m),
+                        "r": (max(xs), min(ys) - m, bx[2] + LANE_MM, max(ys) + m),
+                        "t": (min(xs) - m, bx[1] - LANE_MM, max(xs) + m, min(ys)),
+                        "b": (min(xs) - m, max(ys), max(xs) + m, bx[3] + LANE_MM)}[side]
+                out.append((self._channel(ref, dp, lane, also or []), {dp["p"], dp["n"]}))
         return out
+
+    def escape_bands(self, mine: set, also: list | None = None,
+                     narrow: bool = False) -> list[tuple[tuple, list[tuple]]]:
+        """The straight way out of each pin of the placed fine-pitch ICs whose net is not one of
+        mine: [(all bands of an IC, [band per pin])], each band from the pad tip ESCAPE_PLACE_MM
+        out, as wide as a track and its clearance on each side of the pin's centre line (narrow:
+        ALIGN_SLACK_MM less, so a 0402 aligned with its own pin still fits at 0.5 mm pitch)."""
+        rules = self.plan.get("rules", {})
+        clr = float(rules.get("clearance", 0.15))
+        half = float(rules.get("track", 0.2)) / 2 + (clr - ALIGN_SLACK_MM if narrow else clr)
+        out = []
+        for ref, q in self.parts.items():
+            if not (q.placed or ref in (also or [])) or q.n_pads < 8:
+                continue
+            pads, ext = q.geo[q.rot][1], q.pext[q.rot]
+            pts = list(pads.items())
+            bands = []
+            for num, (px, py) in pts:
+                net = self.pad_net.get((ref, num))
+                hw, hh = ext.get(num, (0.0, 0.0))
+                if not net or net in mine or net in GROUND or abs(hw - hh) < 1e-3:
+                    continue
+                near = min((math.hypot(px - ox, py - oy) for n2, (ox, oy) in pts if n2 != num), default=9.0)
+                if near > FINE_PITCH:
+                    continue
+                x, y = q.pad(num)
+                cx, cy = q.center()
+                if hw > hh:                          # the pin points left or right
+                    sgn = 1.0 if x > cx else -1.0
+                    a, b = x + sgn * hw, x + sgn * (hw + ESCAPE_PLACE_MM)
+                    bands.append((min(a, b), y - half, max(a, b), y + half))
+                else:
+                    sgn = 1.0 if y > cy else -1.0
+                    a, b = y + sgn * hh, y + sgn * (hh + ESCAPE_PLACE_MM)
+                    bands.append((x - half, min(a, b), x + half, max(a, b)))
+            if bands:
+                whole = (min(t[0] for t in bands), min(t[1] for t in bands),
+                         max(t[2] for t in bands), max(t[3] for t in bands))
+                out.append((whole, bands))
+        return out
+
+    def _channel(self, ref: str, dp: dict, lane: tuple, block: list) -> tuple:
+        """An IC that runs several pairs to a connector of its own block (PHY to jack): each
+        pair's lane reaches all the way to the connector's pins, so only the pairs' series parts
+        stand between them and terminations, LED resistors and pull-ups go beside the pairs."""
+        if ref not in block:
+            return lane
+        for c in self.net_parts.get(dp["p"], set()) & self.net_parts.get(dp["n"], set()):
+            if not c.startswith("J") or c not in block:
+                continue
+            shared = sum(1 for d2 in self.plan.get("diff_pairs", [])
+                         if {ref, c} <= self.net_parts.get(d2["p"], set()) & self.net_parts.get(d2["n"], set()))
+            if shared < 2:
+                continue
+            cq = self.parts[c]
+            pts = [cq.pad(num) for num in cq.geo[cq.rot][1] if self.pad_net.get((c, num)) in (dp["p"], dp["n"])]
+            if pts:
+                lane = (min(lane[0], *(t[0] for t in pts)), min(lane[1], *(t[1] for t in pts)),
+                        max(lane[2], *(t[0] for t in pts)), max(lane[3], *(t[1] for t in pts)))
+        return lane
 
     def _turn(self, members: list[str], k: int) -> dict[str, tuple[float, float, int]]:
         """Member positions with the whole group turned by k degrees (KiCad's sense) about 0,0."""
@@ -974,6 +1090,38 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             add_track(net, px, py, ex, ey, tw)
             supply_stubs += 1
 
+    # crowded placement: every fine-pitch signal pin (not a pair's, the pair router takes those)
+    # owns its way out of the pin row before any via or route can take it
+    signal_stubs = 0
+    if plan.get("placement") == "crowded":
+        pair_nets = {n for dp in plan.get("diff_pairs", []) for n in (dp["p"], dp["n"])}
+        for fp in board.GetFootprints():
+            fpads = [q for q in fp.Pads() if q.GetAttribute() == pcbnew.PAD_ATTRIB_SMD]
+            if len(fpads) < 8:
+                continue
+            fcx, fcy = mm(fp.GetPosition().x), mm(fp.GetPosition().y)
+            supply = set((plan.get("supply_pins") or {}).get(fp.GetReference(), []))
+            for pad in fpads:
+                net = pad.GetNetname()
+                if not net or net in plane_or_gnd or net in pair_nets or pad.GetNumber() in supply:
+                    continue
+                px, py = mm(pad.GetPosition().x), mm(pad.GetPosition().y)
+                near = min((math.hypot(mm(q.GetPosition().x) - px, mm(q.GetPosition().y) - py)
+                            for q in fpads if q is not pad), default=9.0)
+                pb = _bbox_mm(pad)
+                w_, h_ = pb[2] - pb[0], pb[3] - pb[1]
+                if near > FINE_PITCH or abs(w_ - h_) < 1e-3:
+                    continue
+                if w_ > h_:
+                    ux, uy, half = (1.0 if px > fcx else -1.0), 0.0, w_ / 2
+                else:
+                    ux, uy, half = 0.0, (1.0 if py > fcy else -1.0), h_ / 2
+                tw = max(rules["min_track"], min(rules["track"], min(w_, h_) * 0.8))
+                ex, ey = px + ux * (half + SUPPLY_STUB_MM), py + uy * (half + SUPPLY_STUB_MM)
+                if path_clear(net, [(px, py), (ex, ey)], [tw]):
+                    add_track(net, px, py, ex, ey, tw)
+                    signal_stubs += 1
+
     # differential pairs next, before any via can land in their way
     pre_done: set[str] = set()
     pair_report: list = []
@@ -1080,6 +1228,8 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
                 segs_n.append((px, py, ex, ey, tw / 2, pad.GetNetname()))
                 joins.append({"net": pad.GetNetname(), "a": [px, py], "b": [ex, ey], "w": tw})
                 stub_end[id(pad)] = (ex, ey)
+    escapes = _escape_paths(board, plane_or_gnd, 2 * ESCAPE_BAND_MM if plan.get("placement") == "crowded"
+                            else ESCAPE_BAND_MM)
     for pad, fp, pb in pads:
         net = pad.GetNetname()
         if net not in plane_nets or pad.GetAttribute() not in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN):
@@ -1111,7 +1261,10 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
         n = math.hypot(*out_dir) or 1.0
         out_dir = (out_dir[0] / n, out_dir[1] / n)
         best = None
-        for vd, vdr in sizes:
+        # first keep the via off every fine-pitch signal pin's straight escape, then anywhere
+        for vd, vdr, free_escapes in [(a, b, f) for f in (True, False) for a, b in sizes]:
+            if best is not None:
+                break
             r = vd / 2
             for ring in range(1, 21):
                 dist = 0.15 * ring + max(pb[2] - pb[0], pb[3] - pb[1]) / 2 + r
@@ -1145,13 +1298,15 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
                         continue
                     if seg_in_rule_area(px, py, vx, vy, tw / 2) or in_rule_area(vx, vy, r + 0.02, "v"):
                         continue
+                    if free_escapes and any(n_ != net and (_seg_point_dist(a_, b_, c_, d_, vx, vy) < r + clr + hw or
+                                                           _seg_seg_dist(px, py, vx, vy, a_, b_, c_, d_) < tw / 2 + clr + hw)
+                                            for a_, b_, c_, d_, hw, n_ in escapes):
+                        continue           # neither the via nor its track across a pin's way out
                     cost = dist - 0.3 * (math.cos(ang) * out_dir[0] + math.sin(ang) * out_dir[1])
                     if best is None or cost < best[0]:
                         best = (cost, vx, vy, vd, vdr)
                 if best is not None:
                     break
-            if best is not None:
-                break
         if best is None:
             # no room for a via: join the nearest pad of the same net and footprint, if the path is clear
             with_via = {m["pad"] for m in made}
@@ -1233,6 +1388,39 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             pairs.append([net, pin, near["pad"]])
     return {"fanout_vias": done, "fanout_failed": [f[1] for f in failed], "route_pairs": pairs,
             "diff_pairs": pair_report, "thermal_vias": thermal_vias, "thermal_pads": thermal_pads}
+
+
+def _escape_paths(board, skip_nets: set[str],
+                  reach: float = ESCAPE_BAND_MM) -> list[tuple[float, float, float, float, float, str]]:
+    """The straight way out of every fine-pitch IC signal pin: a segment from the pad tip
+    reach mm outwards, with the half width of the track that will use it."""
+    out = []
+    for fp in board.GetFootprints():
+        fpads = [q for q in fp.Pads() if q.GetAttribute() == pcbnew.PAD_ATTRIB_SMD]
+        if len(fpads) < 8:
+            continue
+        fcx, fcy = mm(fp.GetPosition().x), mm(fp.GetPosition().y)
+        for pad in fpads:
+            net = pad.GetNetname()
+            if not net or net in skip_nets:
+                continue
+            px, py = mm(pad.GetPosition().x), mm(pad.GetPosition().y)
+            near = min((math.hypot(mm(q.GetPosition().x) - px, mm(q.GetPosition().y) - py)
+                        for q in fpads if q is not pad), default=9.0)
+            if near > FINE_PITCH:
+                continue
+            pb = _bbox_mm(pad)
+            w, h = pb[2] - pb[0], pb[3] - pb[1]
+            if abs(w - h) < 1e-3:                    # a square pad (exposed pad, BGA): no pin row
+                continue
+            dx, dy = px - fcx, py - fcy
+            if w > h:                                # long along x: the pin leaves left or right
+                ux, uy, tip = (1.0 if dx > 0 else -1.0), 0.0, w / 2
+            else:
+                ux, uy, tip = 0.0, (1.0 if dy > 0 else -1.0), h / 2
+            ax, ay = px + ux * tip, py + uy * tip
+            out.append((ax, ay, ax + ux * reach, ay + uy * reach, min(w, h) * 0.4, net))
+    return out
 
 
 def edge_frame(board, plan: dict) -> None:

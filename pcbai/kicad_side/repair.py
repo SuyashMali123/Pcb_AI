@@ -15,6 +15,7 @@ import pcbnew
 
 MM = pcbnew.FromMM
 GRID = 0.1
+HOLE_CLEARANCE = 0.25    # mm copper to a drilled hole (KiCad board setup minimum)
 MARGIN = 6.0          # mm around the two ends that the search may use
 GAP_TRIES = 4         # island pairs tried, nearest first, before ripping up other nets
 VIA_COST = 2.5        # mm of track a via is worth
@@ -122,9 +123,11 @@ class Grid:
                 bb = p.GetBoundingBox()
                 b = (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
                 pth = p.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH)
+                # a drilled hole keeps the (larger) hole clearance on every layer
+                Rh = max(R, HOLE_CLEARANCE + 0.02 + slack + tw / 2) if pth else R
                 for L in layers:
                     if pth or p.IsOnLayer(L):
-                        self._box(self.blocked[L], b, R)
+                        self._box(self.blocked[L], b, Rh)
                 self._box(self.via_blocked, b, Rv + (0.1 if pth else 0.0))
         for t in board.GetTracks():
             if t.GetNetname() == net:

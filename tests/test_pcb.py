@@ -120,6 +120,16 @@ class TestDrc(unittest.TestCase):
         self.assertEqual(s["footprint_internal"], {"errors": 0, "warnings": 1, "types": ["warning:hole_clearance"]})
         self.assertEqual(s["unconnected"]["errors"], 0)
 
+    def test_cleaner_board_wins(self):
+        from pcbai.pcb import PcbReport, _badness
+        a, b = PcbReport(Path("a")), PcbReport(Path("b"))
+        a.drc = {"violations": {"errors": 0, "warnings": 2}, "unconnected": {"errors": 1, "warnings": 0}}
+        b.drc = {"violations": {"errors": 0, "warnings": 0}, "unconnected": {"errors": 0, "warnings": 0}}
+        b.warnings = ["/ETH_RX_P//ETH_RX_N: length skew 2.2 mm after matching (guideline 1.25 mm)"]
+        self.assertLess(_badness(b), _badness(a))           # an open connection is worse than a skew
+        b.warnings = ["/USB_D+//USB_D-: impedance not controlled (0.2 mm to the ground plane on this stack-up)"]
+        self.assertEqual(_badness(b)[:3], (0, 0, 0))        # a note, not a fault: no second placement
+
     def test_fab_rules_sane(self):
         for name, r in FABS.items():
             self.assertGreaterEqual(r["track"], r["min_track"], name)

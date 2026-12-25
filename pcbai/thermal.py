@@ -36,6 +36,8 @@ BUCK_EFFICIENCY = 0.88          # at the rail current, typical for a 5 V -> 3.3 
 BUCK_IC_SHARE = 0.7             # the rest is lost in the inductor and capacitors
 # typical supply current per load (A) when the spec gives none
 LOAD_CURRENT = [(r"^MCU", 0.05), (r"CAN transceiver", 0.07), (r"RS-?485", 0.06),   # bus driven, terminated
+                (r"ENC28J60", 0.19),                         # 180 mA max transmitting, plus the LEDs
+                (r"LAN8720", 0.065),                         # 54 mA max at 100BASE-TX, plus the LEDs
                 (r"Ethernet", 0.15),                         # W5500: 132 mA at 100BASE-TX, plus the LEDs
                 (r"sensor", 0.005), (r"EEPROM|flash|memory", 0.005), (r"LED", 0.01)]
 LOAD_DEFAULT = 0.01
@@ -81,7 +83,8 @@ def estimate_rail_current(spec: dict) -> float:
         if re.search(r"buck|LDO|regulator|connector|receptacle|header", role, re.I) and \
                 not re.search(r"transceiver", role, re.I):
             continue
-        total += next((a for pat, a in LOAD_CURRENT if re.search(pat, role, re.I)), LOAD_DEFAULT)
+        what = f"{role} {p.get('mpn', '')}"
+        total += next((a for pat, a in LOAD_CURRENT if re.search(pat, what, re.I)), LOAD_DEFAULT)
     return round(total * ESTIMATE_MARGIN, 3)
 
 

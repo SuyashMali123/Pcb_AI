@@ -475,7 +475,7 @@ def simulate_board(d: Design, rep: "PcbReport", png: Path, ambient: float) -> No
 
 
 def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | None = None,
-              sch: Path | None = None) -> dict:
+              sch: Path | None = None, placement: str | None = None) -> dict:
     spec = d.spec
     kn = kicad_net_names(d, sch)
     board = spec.get("board", {})
@@ -591,6 +591,7 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
         "esd_parts": sorted(r for r, p in circ.parts.items() if ESD_VALUE.search(p.value)),
         "thermal_sensitive": sensitive,
         "libraries": {k: str(v.resolve()) for k, v in (libraries or {}).items()},
+        "placement": placement or constraints.get("placement", "standard"),
     }
 
 
@@ -684,10 +685,63 @@ def fabrication_outputs(pcb: Path, sch: Path | None, layers: int = 2) -> list[Pa
     return produced
 
 
+PLACEMENTS = ("standard", "crowded")   # placement rules tried in turn until the board comes out clean
+
+
+def _badness(rep: PcbReport) -> tuple:
+    """How far a routed board is from clean, worst first: DRC errors, connections left open,
+    pairs out of guideline, then warnings."""
+    errors = sum(s["errors"] for s in rep.drc.values())
+    pairs = sum(1 for w in rep.warnings if w.startswith("/") and ("skew" in w or "not routed" in w))
+    repairs = sum(1 for w in rep.warnings if w.startswith("repair:"))
+    return (errors, repairs, pairs, len(rep.warnings))
+
+
+def _snapshot(out_dir: Path) -> dict[Path, float]:
+    return {f: f.stat().st_mtime for f in out_dir.iterdir() if f.is_file()}
+
+
 def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: dict[str, Path] | None = None,
               passes: int = 40, outputs: bool = True) -> PcbReport:
+    """Place and route the board. The standard placement first; if that leaves DRC errors, open
+    connections or pairs out of guideline, the crowded rules (escape ways kept free for fine-pitch
+    pins, parts packed by signal) are tried too and the cleaner board is kept. A placement named
+    in the spec (constraints.placement) is used alone."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    plan = make_plan(d, out_dir, name, libraries, sch)
+    fixed = (d.spec.get("constraints") or {}).get("placement")
+    tries = [fixed] if fixed else list(PLACEMENTS)
+    before = _snapshot(out_dir)
+    best, kept = None, out_dir / ".placement_best"
+    for placement in tries:
+        rep = _build_once(d, out_dir, name, sch, libraries, passes, placement)
+        rep.routing["placement"] = placement
+        if best is None or _badness(rep) < _badness(best):
+            best = rep
+            if placement != tries[-1]:           # keep this board's files while the next one is tried
+                shutil.rmtree(kept, ignore_errors=True)
+                kept.mkdir()
+                for f, t in _snapshot(out_dir).items():
+                    if before.get(f) != t:
+                        shutil.copy2(f, kept / f.name)
+            else:
+                shutil.rmtree(kept, ignore_errors=True)
+        if not _badness(best)[:3] == (0, 0, 0):
+            continue
+        if best is rep:
+            shutil.rmtree(kept, ignore_errors=True)
+        break
+    if kept.exists():                            # an earlier board was better: put its files back
+        for f in kept.iterdir():
+            shutil.copy2(f, out_dir / f.name)
+        shutil.rmtree(kept, ignore_errors=True)
+    if outputs:
+        best.outputs = fabrication_outputs(best.pcb, sch, int(best.plan["board"]["layers"]))
+    return best
+
+
+def _build_once(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: dict[str, Path] | None,
+                passes: int, placement: str) -> PcbReport:
+    plan = make_plan(d, out_dir, name, libraries, sch, placement)
     plan_file = out_dir / f"{name}.plan.json"
     plan_file.write_text(json.dumps(plan, indent=1), encoding="utf-8")
     extra = list((libraries or {}).values())
@@ -818,6 +872,4 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
         # full speed (12 Mbit/s): a few mm do not matter; high speed would need < ~1.5 mm
         if abs(lp - ln) > 10:
             rep.warnings.append(f"USB_D+/USB_D- length mismatch {abs(lp - ln):.1f} mm (over 10 mm)")
-    if outputs:
-        rep.outputs = fabrication_outputs(rep.pcb, sch, int(plan["board"]["layers"]))
     return rep

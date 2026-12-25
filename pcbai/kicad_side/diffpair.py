@@ -1166,9 +1166,12 @@ class PairRouter:
                          {tuple(it[3]), tuple(it[4])} == {tuple(a), tuple(b)}), None)
             if item is None:
                 continue
-            # smallest bumps first: they keep closest to the partner and clear of other parts
-            for amp in AMPS:
-                take = min(need, _bump_capacity(L, amp, tw, clr))
+            # the smallest bumps that make up the whole skew here (they keep closest to the partner
+            # and clear of other parts); if none can, the biggest that fit, then smaller ones
+            caps = {amp: _bump_capacity(L, amp, tw, clr) for amp in AMPS}
+            order = [a_ for a_ in AMPS if caps[a_] >= need] + [a_ for a_ in reversed(AMPS) if caps[a_] < need]
+            for amp in order:
+                take = min(need, caps[amp])
                 if take < 0.05:
                     continue
                 pts = _bumps(a, b, side, take, tw, clr, amps=(amp,))

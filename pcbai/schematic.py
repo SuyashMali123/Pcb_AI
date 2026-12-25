@@ -555,11 +555,17 @@ def _terminate(w: "_Writer", stubs: list[tuple[str, int, int, float, float]]) ->
     """Label or power-symbol every stub end. Neighbouring top/bottom pins on the same net
     share one symbol: their stub ends are joined by a wire (junction dots in between)."""
     chains: list[list[tuple[str, int, int, float, float]]] = []
+
+    def between(a: tuple, ex: float, ey: float) -> bool:
+        """Another pin's stub end on the wire from a to (ex, ey): joining would short it."""
+        return any(abs(o[4] - ey) < 1e-6 and min(a[3], ex) + 1e-6 < o[3] < max(a[3], ex) - 1e-6
+                   for o in stubs)
     for st in sorted(stubs, key=lambda t: (t[0], t[1], t[2], t[4], t[3])):
         net, dx, dy, ex, ey = st
         last = chains[-1][-1] if chains else None
         if (dx == 0 and last is not None and last[0] == net and last[1] == 0 and last[2] == dy
-                and abs(last[4] - ey) < 1e-6 and ex - last[3] <= 2 * 2.54 + 1e-6):
+                and abs(last[4] - ey) < 1e-6 and ex - last[3] <= 2 * 2.54 + 1e-6
+                and not between(last, ex, ey)):
             chains[-1].append(st)
         else:
             chains.append([st])

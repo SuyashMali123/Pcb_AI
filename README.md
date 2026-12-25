@@ -268,6 +268,16 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   from each supply pin, buck small input capacitor <= 2 mm and bulk <= 3 mm from VIN, inductor
   <= 2 mm from SW, feedback divider <= 3 mm from FB, bulk capacitors <= 6 mm, crystal <= 4 mm;
   anything over is a warning with the distance;
+- **two placements, the cleaner kept**: the standard placement is routed first. If it leaves a
+  DRC error, an open connection or a pair out of guideline, the board is placed again with the
+  crowded rules and the cleaner of the two is kept (`constraints: {placement: crowded}` forces
+  one). Crowded rules: the straight way out of every fine-pitch IC pin (1.6 mm past the pad tip,
+  a track and its clearance wide) stays free of other nets' small parts (a decoupling capacitor
+  may come 0.05 mm closer, so it still fits in line with its own pin at 0.5 mm pitch), passives
+  are pulled to their signal pins rather than to plane pins, each signal pin gets an escape stub
+  before anything else is drawn, and the fan-out keeps vias and their tracks off those ways out;
+- **crystal next to its pins**: a crystal is turned so its two pins face the IC pins they serve
+  (with the crowded rules its load capacitors also go beside the crystal rather than the IC);
 - **edge connectors face out**: a connector's opening (where the plug or wire goes in) is found
   from the footprint, either its "PCB Edge" mark or the side of the body reaching furthest from
   its pins (right-angle headers, terminal blocks, JST side-entry). It is turned to the edge and
@@ -287,6 +297,23 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   the jack's centre tap by 6.8n (WIZnet's note for MagJacks); an HR911105A MagJack (transformer,
   Bob-Smith network and LEDs inside) on a board edge with its shield to GND through 1nF/2kV. No
   pour on any layer under the jack; its plane pins are joined to the plane with tracks;
+- **ENC28J60** (SPI, 10BASE-T; say "ENC28J60"): Microchip DS39662E figure 2-4 with the errata
+  (DS80349): 100n on each of the five VDD pins + 10u, VCAP 10u, RBIAS 2.32k 1% (silicon B5/B7;
+  B1/B4 need 2.7k), 25 MHz crystal with 27p loads (2 x (CL - 4 pF) for 18 pF), a ferrite bead from
+  the rail to the TX centre tap with 100n, TPOUT+/- 49.9R to it, TPIN+/- 49.9R to a separate RX
+  centre tap with 100n, the jack LEDs sourced from LEDA/LEDB through 330R with 10k across each
+  (errata: the LED pin's level sets duplex), 10k pull-ups on CS and RESET; notes: SPI 8-20 MHz,
+  about 180 mA while sending;
+- **LAN8720A** (RMII PHY; say "LAN8720" or "RMII"): Microchip data sheet rev 1.4: 100n on each
+  VDD1A/VDD2A/VDDIO + 1u + 10u, VDDCR 1u + 470p (its own 1.2 V regulator, a power flag for ERC),
+  RBIAS 12.1k 1%, 25 MHz crystal 27p, LED2/nINTSEL strapped low with 10k so the PHY drives the
+  50 MHz REF_CLK, REFCLKO through 22R to the MCU's ETH_REF_CLK, 4 x 49.9R to the centre tap,
+  active-high LEDs through 270R, MDIO 1.5k pull-up, PHY address 0. The RMII pins come from the
+  MCU's own pin alternates; an MCU without an Ethernet MAC (no ETH_REF_CLK) stops the design with
+  an error instead of a board that cannot work;
+- **STM32F4/F7 core**: the VCAP pins get their own nets with 2.2u each (4.7u if there is only
+  one), BOOT0 10k to GND, PDR_ON to the rail, BYPASS_REG to GND (ST AN4488). Pin functions shared
+  under two names (`SYS_JTMS-SWDIO`) answer to either, so SWD is found on F4 parts too;
 - **any differential pair**: besides USB, CAN and RS-485, every pair of nets whose names differ
   only in a P/N or +/- suffix (`ETH_TX_P`/`ETH_TX_N`, `LVDS_CLK+`/`LVDS_CLK-`, `MIPI_D0P`/`MIPI_D0N`)
   is a pair, or list them under `diff_pairs:` (`p`, `n`, `z`, `kind`). Impedance and skew limit
@@ -295,7 +322,12 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   capacitors, damping resistors) are placed side by side with their pins level, and the pair is
   routed through them as one; nothing else may sit in the lane where a pair leaves an IC
   (terminations go beside it), and an IC with several pairs to a connector keeps a routing
-  channel to it wide enough for the pairs plus a series part and a decoupling capacitor;
+  channel to it wide enough for the pairs plus a series part and a decoupling capacitor; when
+  the IC and a connector of the same block share two pairs or more, that lane runs all the way to
+  the connector's pair pins. Length matching uses the smallest bumps that make up the whole skew
+  on a segment, and bigger ones only where small ones cannot;
+- **hole clearance**: the repair router keeps every track 0.25 mm from plated and unplated holes
+  (the fab rule), not just from their copper;
 - **pairs on other layers**: where the top layer has no room, a pair drops through a via per line
   (in front of the IC, beyond its pins' escape zone, with a ground via within 2 mm for the return
   current) to an inner signal layer (6+ layers: stripline) or the bottom layer, runs coupled
@@ -379,7 +411,7 @@ in still air; the EMC figure covers the switching loops' differential mode only,
 clocks or common mode), coupled routing where a pair's pins are too crowded on every layer (it
 then goes to the autorouter with a warning), length matching on segments too short for a bump
 (a pair that is two short hops between neighbouring parts keeps its skew, with a warning),
-Ethernet PHYs other than the W5500, blind/buried vias, or any placement judgement the
+Ethernet chips other than the W5500, ENC28J60 and LAN8720A, blind/buried vias, or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools
