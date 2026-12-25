@@ -16,6 +16,7 @@ import pcbnew
 MM = pcbnew.FromMM
 GRID = 0.1
 MARGIN = 6.0          # mm around the two ends that the search may use
+GAP_TRIES = 4         # island pairs tried, nearest first, before ripping up other nets
 VIA_COST = 2.5        # mm of track a via is worth
 BEND_COST = 0.3
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
@@ -269,15 +270,23 @@ def _ends(grid, island, layers, other_pts):
 
 
 def _closest(isl):
-    best = None
+    return _gaps(isl)[0]
+
+
+def _gaps(isl):
+    """Each pair of islands with its closest points, nearest pair first: when the nearest gap
+    is boxed in, an island can still join its net somewhere else."""
+    out = []
     for a in range(len(isl)):
         for b in range(a + 1, len(isl)):
+            best = None
             for pa in _points(isl[a]):
                 for pb in _points(isl[b]):
                     d = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
                     if best is None or d < best[0]:
                         best = (d, a, b, pa, pb)
-    return best
+            out.append(best)
+    return sorted(out, key=lambda g: g[0])
 
 
 def _rel(pt):
@@ -292,27 +301,31 @@ def _connect(board, plan, net, nets, keep, layers, added) -> tuple[bool, list[di
         isl = islands(board, net)
         if len(isl) < 2:
             return True, report, None
-        _d, a, b, pa, pb = _closest(isl)
         tw = next((c["track"] for c in classes.values() if net in c.get("nets", [])), plan["rules"]["track"])
         tw = min(tw, 0.4)
-        x0, x1 = min(pa[0], pb[0]) - MARGIN, max(pa[0], pb[0]) + MARGIN
-        y0, y1 = min(pa[1], pb[1]) - MARGIN, max(pa[1], pb[1]) + MARGIN
+        gaps = _gaps(isl)
+        first_gap = (gaps[0][3], gaps[0][4])
         drawn = None
-        for slack in (GRID / 2, 0.0):      # safe margin first; a thin one only if checked exactly
-            grid = Grid(board, plan, net, x0, y0, x1, y1, tw, layers, slack)
-            starts = _ends(grid, isl[a], layers, None)
-            goals = _ends(grid, isl[b], layers, None)
-            path = grid.search(starts, goals) if starts and goals else None
-            if path is None:
-                continue
-            drawn = _draw(board, grid, path, nets[net], tw, keep)
-            if slack or _clear(board, drawn, net, plan["rules"]["clearance"]):
+        for _d, a, b, pa, pb in gaps[:GAP_TRIES]:
+            x0, x1 = min(pa[0], pb[0]) - MARGIN, max(pa[0], pb[0]) + MARGIN
+            y0, y1 = min(pa[1], pb[1]) - MARGIN, max(pa[1], pb[1]) + MARGIN
+            for slack in (GRID / 2, 0.0):      # safe margin first; a thin one only if checked exactly
+                grid = Grid(board, plan, net, x0, y0, x1, y1, tw, layers, slack)
+                starts = _ends(grid, isl[a], layers, None)
+                goals = _ends(grid, isl[b], layers, None)
+                path = grid.search(starts, goals) if starts and goals else None
+                if path is None:
+                    continue
+                drawn = _draw(board, grid, path, nets[net], tw, keep)
+                if slack or _clear(board, drawn, net, plan["rules"]["clearance"]):
+                    break
+                for it in drawn:
+                    board.Remove(it)
+                drawn = None
+            if drawn is not None:
                 break
-            for it in drawn:
-                board.Remove(it)
-            drawn = None
         if drawn is None:
-            return False, report, (pa, pb)
+            return False, report, first_gap
         added += drawn
         report.append({"net": net, "ok": True, "from": _rel(pa), "to": _rel(pb), "cells": len(path)})
     return len(islands(board, net)) < 2, report, None

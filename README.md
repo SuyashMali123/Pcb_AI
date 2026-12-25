@@ -297,8 +297,11 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   current) to an inner signal layer (6+ layers: stripline) or the bottom layer, runs coupled
   there at that layer's own width and gap, and comes back up. A through-hole connector needs no
   vias; if the two lines' order differs between the ends, one line stays below up to its pin and
-  the other comes up through a via and crosses over it on the top layer. Length matching is
-  still done on the top layer only;
+  the other comes up through a via and crosses over it on the top layer. On the top layer too a
+  needed swap is made at the through-hole end when there is one. Length matching adds its bumps
+  on whichever layer the shorter line runs. The ground via goes just outside the pair's pour
+  keepback, so the outer pours reach it as well as the plane; one that still ends up joined to a
+  single layer is removed after the fill and the review says the return current has no via there;
 - **thermal map**: after routing, a steady-state heat-spreading simulation of the board (0.5 mm
   finite differences; in-plane conduction through each copper layer weighted by how much of it
   is copper, plus the FR4; convection and radiation from both faces, still air). Sources are the
@@ -321,7 +324,15 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   reroute: the other nets' segments in its way come out, it is routed, they are routed again,
   and if any of them cannot be, everything goes back as it was. The grid keeps half a cell of
   extra clearance; only where that leaves no way through is a tighter route tried, and then
-  each new segment is checked against every other net's copper exactly before it is kept;
+  each new segment is checked against every other net's copper exactly before it is kept. When
+  the nearest gap of a net is boxed in, its islands are tried against each other in order of
+  distance before anything is ripped up;
+- **fine-pitch supply pins**: a pin of a fine-pitch IC (0.65 mm pitch or less) on a supply with
+  no plane (an analog rail behind a ferrite bead) gets a short stub straight out past the pin row
+  before anything else is routed, so the pair fan-outs beside it leave it an exit; stubs that
+  nothing joined are removed at the end;
+- **clean-up**: router leftovers go: dangling tracks, slivers, and vias that copper reaches on
+  only one layer (after the fill), so DRC has no dangling-track or dangling-via warnings;
 - **EMI**: GND pours on both outer layers (kept back from the differential pair so it stays an
   edge-coupled microstrip), GND stitching vias every 4 mm along the board edge and on a 6 mm grid
   wherever they clear everything, and a return-path check that every signal track has a plane
@@ -361,9 +372,9 @@ design does not leave the machine. `--passes N` sets its pass limit, `--no-outpu
 
 What it does not do yet: a full 3D thermal or field solver (the thermal map is a 2D board model
 in still air; the EMC figure covers the switching loops' differential mode only, not cables,
-clocks or common mode), length matching of a pair's run on an inner
-or bottom layer, coupled routing where a pair's pins are too crowded on every layer (it then goes
-to the autorouter with a warning, as Ethernet RX on a W5500 packed next to its jack can),
+clocks or common mode), coupled routing where a pair's pins are too crowded on every layer (it
+then goes to the autorouter with a warning), length matching on segments too short for a bump
+(a pair that is two short hops between neighbouring parts keeps its skew, with a warning),
 Ethernet PHYs other than the W5500, blind/buried vias, or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 

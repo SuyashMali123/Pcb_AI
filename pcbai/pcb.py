@@ -767,6 +767,15 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
             break
     placed_pcb.unlink(missing_ok=True)
     rep.drc = summarize_drc(data)
+    dead = rep.routing.get("dead_vias", [])
+    for dp in rep.routing.get("diff_pairs", []):
+        lost = [xy for xy in dp.get("return_vias", []) if any(abs(xy[0] - v["xy"][0]) < 0.02 and
+                                                           abs(xy[1] - v["xy"][1]) < 0.02 for v in dead)]
+        if lost:
+            dp["return_vias_lost"] = lost
+            rep.warnings.append(f"{dp['p']}/{dp['n']}: the ground via at its layer change {lost} reached only one "
+                                "ground layer and was removed; the return current crosses at the nearest "
+                                "stitching via or decoupling capacitor: keep one within 2 mm")
     simulate_board(d, rep, out_dir / f"{name}_thermal.png", ambient)
     for key, s in rep.drc.items():
         if s["errors"]:

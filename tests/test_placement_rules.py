@@ -77,6 +77,36 @@ class TestCut(unittest.TestCase):
         self.assertIn((0.0, 0.5), spots)
 
 
+class TestRepairGaps(unittest.TestCase):
+    def test_every_island_pair_nearest_first(self):
+        rp = _import("repair")
+        pad = lambda x, y: ("pad", {0}, None, (x, y))
+        isl = [[pad(0.0, 0.0)], [pad(1.0, 0.0)], [pad(5.0, 0.0), ("track", {0}, None, (5.0, 0.0), (3.0, 0.0))]]
+        gaps = rp._gaps(isl)
+        # 0-1: 1.0; 1-2: 2.0 (to the track end at x=3); 0-2: 3.0
+        self.assertEqual([(g[1], g[2]) for g in gaps], [(0, 1), (1, 2), (0, 2)])
+        self.assertEqual([round(g[0], 3) for g in gaps], [1.0, 2.0, 3.0])
+        self.assertEqual(rp._closest(isl)[1:3], (0, 1))
+
+
+class TestThroughHoleEnd(unittest.TestCase):
+    def test_is_pth(self):
+        from unittest import mock
+        d = _import("diffpair")
+        pth = 1
+
+        class Pad:
+            def __init__(self, a):
+                self.a = a
+
+            def GetAttribute(self):
+                return self.a
+        with mock.patch.object(d, "pcbnew", types.SimpleNamespace(PAD_ATTRIB_PTH=pth)):
+            self.assertTrue(d.PairRouter.is_pth({"pads": [Pad(pth), Pad(pth)]}))
+            self.assertFalse(d.PairRouter.is_pth({"pads": [Pad(pth), Pad(pth + 1)]}))
+            self.assertFalse(d.PairRouter.is_pth({"pads": []}))
+
+
 class _FakePart:
     """Just enough of board.Part: two pads at +-0.48 mm along x (rot 0) or y (rot 90)."""
     def __init__(self, ref, n=2, rot=0, x=0.0, y=0.0):

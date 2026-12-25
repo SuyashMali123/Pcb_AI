@@ -40,6 +40,8 @@ FP_DIRS = [os.environ.get("KICAD10_FOOTPRINT_DIR"), os.environ.get("KICAD9_FOOTP
            "/usr/local/share/kicad/footprints", "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints",
            "C:/Program Files/KiCad/10.0/share/kicad/footprints", "C:/Program Files/KiCad/9.0/share/kicad/footprints"]
 GROUND = {"GND", "GNDA", "GNDD", "GNDPWR"}
+FINE_PITCH = 0.65        # mm between pad centres: a fine-pitch IC (QFN/QFP/TSSOP)
+SUPPLY_STUB_MM = 0.6     # mm a fine-pitch supply pin's escape stub reaches past the pad tip
 LANE_MM = 2.5         # how far in front of an IC's pair pins other parts stay clear
 LANE_COST = 15.0      # placement cost of a part sitting in such a lane (mm of extra distance)
 
@@ -793,6 +795,9 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
         return any(in_rule_area(ax + (bx - ax) * i / n, ay + (by - ay) * i / n, half_w + 0.02) for i in range(0, n + 1))
 
     vias: list[tuple[float, float, float, str]] = []      # x, y, radius, net
+    # entries of `vias` that are samples of a track below the top layer: vias keep clear of
+    # them, top-layer tracks do not need to (entry -> count, the same sample can occur twice)
+    below: dict[tuple, int] = {}
     made: list[dict] = []
     joins: list[dict] = []
     segs_n: list[tuple[float, float, float, float, float, str]] = []
@@ -823,8 +828,9 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             for a_, b_, c_, d_, hw, n_ in segs_n:
                 if n_ != net and _seg_seg_dist(ax, ay, bx, by, a_, b_, c_, d_) < hw + tw / 2 + clr:
                     return False
-            for vx, vy, vr, n_ in vias:
-                if n_ != net and _seg_point_dist(ax, ay, bx, by, vx, vy) < vr + tw / 2 + clr:
+            for v in vias:
+                vx, vy, vr, n_ = v
+                if n_ != net and v not in below and _seg_point_dist(ax, ay, bx, by, vx, vy) < vr + tw / 2 + clr:
                     return False
         return True
 
@@ -882,6 +888,39 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             for (ax, ay), (bx, by), tw in zip(pts, pts[1:], widths):
                 add_track(net, ax, ay, bx, by, tw)
 
+    # supply pins of fine-pitch ICs on a rail with no plane (a filtered analog supply): a short
+    # stub straight out past the pin row first, so pair fan-outs and other tracks leave each its
+    # exit and the routers start from open board, not from a pad boxed in by its neighbours
+    supply_stubs = 0
+    plane_or_gnd = set(plane_nets) | {plan.get("gnd_net", "GND")}
+    for ref, pins in (plan.get("supply_pins") or {}).items():
+        fp = board.FindFootprintByReference(ref)
+        if fp is None:
+            continue
+        fpads = [q for q in fp.Pads() if q.GetAttribute() == pcbnew.PAD_ATTRIB_SMD]
+        fcx, fcy = mm(fp.GetPosition().x), mm(fp.GetPosition().y)
+        for pad in fpads:
+            net = pad.GetNetname()
+            if pad.GetNumber() not in pins or not net or net in plane_or_gnd:
+                continue
+            px, py = mm(pad.GetPosition().x), mm(pad.GetPosition().y)
+            near = min((math.hypot(mm(q.GetPosition().x) - px, mm(q.GetPosition().y) - py)
+                        for q in fpads if q is not pad), default=9.0)
+            if near > FINE_PITCH:
+                continue
+            pb = _bbox_mm(pad)
+            dx, dy = px - fcx, py - fcy
+            if abs(dx) >= abs(dy):
+                ux, uy, half = (1.0 if dx > 0 else -1.0), 0.0, (pb[2] - pb[0]) / 2
+            else:
+                ux, uy, half = 0.0, (1.0 if dy > 0 else -1.0), (pb[3] - pb[1]) / 2
+            tw = max(rules["min_track"], min(rules["track"], min(pb[2] - pb[0], pb[3] - pb[1]) * 0.8))
+            ex, ey = px + ux * (half + SUPPLY_STUB_MM), py + uy * (half + SUPPLY_STUB_MM)
+            if not path_clear(net, [(px, py), (ex, ey)], [tw]):
+                continue
+            add_track(net, px, py, ex, ey, tw)
+            supply_stubs += 1
+
     # differential pairs next, before any via can land in their way
     pre_done: set[str] = set()
     pair_report: list = []
@@ -893,7 +932,7 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             made=made, joins=joins, add_track=add_track, path_clear=path_clear, in_rule_area=in_rule_area,
             pre_done=pre_done, keep=_KEEP, x0=x0, y0=y0, w=w, h=h, edge=edge, bx0=x0 + edge, by0=y0 + edge,
             bx1=x0 + w - edge, by1=y0 + h - edge, track_areas=[_bbox_mm(z.Outline()) for z in areas["t"]],
-            courtyards=courtyards, bsegs=[])
+            courtyards=courtyards, bsegs=[], below=below)
         pair_report = diffpair.route_pairs(ctx, plan["diff_pairs"])
 
     # thermal: a part's thermal pad (exposed pad, power tab) connects solidly to the planes and,
@@ -1070,9 +1109,14 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
                                           and t[1].GetAttribute() != pcbnew.PAD_ATTRIB_PTH, t[0]))
             joined = False
             targets_j = [(d_, (mm(o.GetPosition().x), mm(o.GetPosition().y)), o) for d_, o in mates[:6]]
-            targets_j += sorted(((math.hypot(ax - px, ay - py), (ax, ay), None) for ax, ay, ar, n_ in vias if n_ == net),
-                                key=lambda t: t[0])[:4]
-            targets_j.sort(key=lambda t: t[0])
+            targets_j += sorted(((math.hypot(ax - px, ay - py), (ax, ay), None) for ax, ay, ar, n_ in vias
+                                 if n_ == net and (ax, ay, ar, n_) not in below), key=lambda t: t[0])[:4]
+
+            def anchored(t):     # a via, a through-hole pad or a pad that has its plane via
+                o = t[2]
+                return o is None or o.GetAttribute() == pcbnew.PAD_ATTRIB_PTH or \
+                    f"{o.GetParentFootprint().GetReference()}-{o.GetNumber()}" in with_via
+            targets_j.sort(key=lambda t: (not anchored(t), t[0]))
             for dist, (ox, oy), o in targets_j:
                 if dist > 3.0:
                     continue
@@ -1353,9 +1397,10 @@ def split_t_junctions(board) -> int:
     return split
 
 
-def remove_dangling(board) -> int:
+def remove_dangling(board, stubs: bool = False) -> int:
     """Delete unlocked tracks with an end that touches nothing (router leftovers), repeatedly,
-    since removing one can leave its neighbour dangling."""
+    since removing one can leave its neighbour dangling. stubs: also short locked fan-out stubs
+    whose far end nothing joined (only once the repair is done: it may still start there)."""
     removed = 0
     for _round in range(20):
         board.BuildConnectivity()
@@ -1388,7 +1433,10 @@ def remove_dangling(board) -> int:
                         gone.append(t)
                         continue
             if t.IsLocked():
-                continue
+                # a fan-out stub (or a piece of one) whose far end nothing joined: useless copper.
+                # Long locked tracks (pair lines) are never taken
+                if not stubs or t.GetLength() > pcbnew.FromMM(2.0):
+                    continue
             for e in (t.GetStart(), t.GetEnd()):
                 net, layer = t.GetNetCode(), t.GetLayer()
                 if any(p.GetNetCode() == net and p.IsOnLayer(layer) and p.HitTest(e) for p in pads):
@@ -1402,6 +1450,35 @@ def remove_dangling(board) -> int:
                     continue
                 gone.append(t)
                 break
+        # a via that copper reaches on one layer only (router leftover): DRC's via_dangling.
+        # Its track ends on that layer are joined directly, then it goes
+        poured = {z.GetNetCode() for z in zones}
+        for v in vias:
+            if v.IsLocked() or v.GetNetCode() in poured:
+                continue
+            c, net = v.GetPosition(), v.GetNetCode()
+            ends = [(t, e) for t in tracks if t.GetNetCode() == net and t not in gone
+                    for e in (t.GetStart(), t.GetEnd()) if v.HitTest(e)]
+            layers = {t.GetLayer() for t, _e in ends}
+            on_pad = [p for p in pads if p.GetNetCode() == net and p.HitTest(c)]
+            if len(layers) > 1 or any(p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH for p in on_pad):
+                continue
+            if layers and any(not p.IsOnLayer(next(iter(layers))) for p in on_pad):
+                continue              # a pad on another layer: the via joins two layers
+            if len({p.GetLayer() for p in on_pad}) > 1:
+                continue
+            if layers:
+                lay = next(iter(layers))
+                for t, e in ends:
+                    if e != c:
+                        j = pcbnew.PCB_TRACK(board)
+                        j.SetStart(c)
+                        j.SetEnd(e)
+                        j.SetWidth(t.GetWidth())
+                        j.SetLayer(lay)
+                        j.SetNet(t.GetNet())
+                        board.Add(j)
+            gone.append(v)
         if not gone:
             break
         for t in gone:
@@ -1409,6 +1486,32 @@ def remove_dangling(board) -> int:
             _KEEP.append(t)
         removed += len(gone)
     return removed
+
+
+def one_layer_vias(board) -> list[dict]:
+    """After the fill: vias that copper (tracks, pads, filled pours) reaches on fewer than two
+    layers carry no current (DRC via_dangling): remove them. Returns what was removed."""
+    pads = [p for fp in board.GetFootprints() for p in fp.Pads()]
+    zones = [z for z in board.Zones() if not z.GetIsRuleArea() and z.IsFilled()]
+    tracks = [t for t in board.GetTracks() if not isinstance(t, pcbnew.PCB_VIA)]
+    gone = []
+    for v in [t for t in board.GetTracks() if isinstance(t, pcbnew.PCB_VIA)]:
+        c, net = v.GetPosition(), v.GetNetCode()
+        layers = {t.GetLayer() for t in tracks if t.GetNetCode() == net and (v.HitTest(t.GetStart()) or v.HitTest(t.GetEnd()))}
+        for p in pads:
+            if p.GetNetCode() == net and p.HitTest(c):
+                layers |= {-1, -2} if p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH else {p.GetLayer()}
+        for z in zones:
+            if z.GetNetCode() == net:
+                layers |= {lid for lid in z.GetLayerSet().Seq() if z.HitTestFilledArea(lid, c)}
+        if len(layers) < 2:
+            gone.append(v)
+    out = []
+    for v in gone:
+        out.append({"net": v.GetNetname(), "xy": [round(mm(v.GetPosition().x) - 100, 2), round(mm(v.GetPosition().y) - 100, 2)]})
+        board.Remove(v)
+        _KEEP.append(v)
+    return out
 
 
 def place(plan: dict) -> None:
@@ -1684,6 +1787,7 @@ def do_import(plan: dict) -> None:
         board.BuildConnectivity()
         t_split += split_t_junctions(board)       # splitting can leave a sliver past the T: then clean
         dangling += remove_dangling(board)
+    dangling += remove_dangling(board, stubs=True)
     hidden = tidy_silk(board, plan)
     import emi
     gnd = board.FindNet(plan.get("gnd_net", "GND"))
@@ -1721,6 +1825,11 @@ def do_import(plan: dict) -> None:
         filler = pcbnew.ZONE_FILLER(board)
         filler.Fill(board.Zones())
     board.BuildConnectivity()
+    dead_vias = one_layer_vias(board)
+    if dead_vias:
+        filler = pcbnew.ZONE_FILLER(board)
+        filler.Fill(board.Zones())
+        board.BuildConnectivity()
     rpath = emi.return_path(board, plan)
     layout = layout_check.check(board, plan)
     sim = sim_inputs(board, plan)
@@ -1736,7 +1845,7 @@ def do_import(plan: dict) -> None:
                       "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling, "t_junctions_split": t_split,
                       "widened_power": widened, "gnd_poured": poured, "stitch_vias": stitched,
                       "pour_keepback": keepback, "return_path": rpath, "layout": layout, "repaired": repaired,
-                      "sim": sim,
+                      "sim": sim, "dead_vias": dead_vias,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
 
 
