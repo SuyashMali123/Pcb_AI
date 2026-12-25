@@ -214,6 +214,29 @@ what the tool cannot judge (footprints against ordering codes, mechanics, the re
 against its datasheet, stackup with the fab, real currents, BOM, silkscreen) plus every warning
 it raised, and the computed design values (divider ratios, soft start, pull-ups).
 
+**Fab and mechanical checks.** After the Gerbers, every run also writes and checks what the
+assembler and the enclosure need:
+
+- `fab/<name>-bom-jlc.csv` and `fab/<name>-cpl-jlc.csv`: BOM (Comment, Designator, Footprint,
+  LCSC Part #) and placement list (Designator, Mid X, Mid Y, Layer, Rotation) in JLCPCB's format,
+  in the Gerbers' frame. Mid X/Y is the part centre: KiCad's anchor for SMD parts, the courtyard
+  centre for through-hole parts (their anchor is pin 1). Checked: both lists hold the same parts,
+  no SMD part with its anchor more than 0.5 mm off its body, parts without a stock number. Stock
+  numbers come from `lcsc:` on a part or `assembly: {lcsc: {U1: C2040, "100n/0402": C1525}}`;
+- `<name>_assembly.png`: top and bottom with every part's outline, reference and pin 1 (red dot),
+  to hold against the assembler's placement preview. Rotations are KiCad's (IPC-7351 zero
+  orientation); the assembler turns some packages to its reel orientation, so where its preview
+  shows a part turned, add `assembly: {rotations: {"^SOT-23": 180}}` (footprint regex: degrees);
+- silkscreen: reference designators avoid pads, vias (stitching vias too) and the board edge,
+  measured by their drawn strokes and slid along the part's sides to find room; the finished board
+  is checked again and anything left is a warning naming the pad or via;
+- 3D, from the board STEP (every part named by its reference): height of each part above the
+  top and below the bottom (limits: `mechanical: {max_height_top_mm: 8, max_height_bottom_mm: 2}`),
+  and footprints whose model file the library lacks. With `mechanical: {enclosure: case.step,
+  board_at_mm: [x, y, z], board_rotate_deg: 0, clearance_mm: 0.5}` (where the board's lower-left
+  bottom corner sits in the enclosure's coordinates) every part and the board are intersected
+  with the enclosure: an overlap is an error naming the part, a gap under the clearance a warning.
+
 The schematic is made and checked first (as above); then, in KiCad's own Python (`pcbnew`):
 
 - **board**: outline from `size_mm`, stack-up from `layers` (table below), design rules and net
@@ -411,7 +434,8 @@ in still air; the EMC figure covers the switching loops' differential mode only,
 clocks or common mode), coupled routing where a pair's pins are too crowded on every layer (it
 then goes to the autorouter with a warning), length matching on segments too short for a bump
 (a pair that is two short hops between neighbouring parts keeps its skew, with a warning),
-Ethernet chips other than the W5500, ENC28J60 and LAN8720A, blind/buried vias, or any placement judgement the
+Ethernet chips other than the W5500, ENC28J60 and LAN8720A, BGA fan-out and length-matched buses (DDR),
+blind/buried vias, the assembler's reel rotations (only the corrections you give), or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
 ### Individual tools

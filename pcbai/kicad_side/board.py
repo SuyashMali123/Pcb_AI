@@ -45,6 +45,7 @@ FINE_PITCH = 0.65        # mm between pad centres: a fine-pitch IC (QFN/QFP/TSSO
 SUPPLY_STUB_MM = 0.6     # mm a fine-pitch supply pin's escape stub reaches past the pad tip
 ESCAPE_BAND_MM = 1.0     # mm past a fine-pitch signal pin's tip kept free of other nets' plane vias
 ESCAPE_PLACE_MM = 1.6    # mm past it kept free of other nets' parts: beyond the first ring of parts
+SILK_SHIFTS = (0.0, -0.6, 0.6, -1.2, 1.2)   # mm a reference may slide along its part's side
 ALIGN_SLACK_MM = 0.05    # mm a decoupling capacitor may come into a neighbour pin's escape band
 LANE_MM = 2.5         # how far in front of an IC's pair pins other parts stay clear
 LANE_COST = 15.0      # placement cost of a part sitting in such a lane (mm of extra distance)
@@ -1899,12 +1900,16 @@ def _bbox_mm(item):
 
 
 def tidy_silk(board, plan: dict) -> None:
-    """Reference designators: small, placed next to their part where they touch no pad,
+    """Reference designators: small, placed next to their part where they touch no pad, no via,
     no other text and no other silkscreen; hidden (kept on the Fab layer) if no spot is free."""
     size = MM(plan["rules"].get("silk_text", 0.8))
     thick = MM(plan["rules"].get("silk_line", 0.12))
     gap = 0.15
     pads = [_bbox_mm(p) for fp in board.GetFootprints() for p in fp.Pads()]
+    for t in board.GetTracks():                    # text over a via prints badly on the bump
+        if isinstance(t, pcbnew.PCB_VIA):
+            vx, vy, vr = mm(t.GetPosition().x), mm(t.GetPosition().y), mm(t.GetWidth(pcbnew.F_Cu)) / 2
+            pads.append((vx - vr, vy - vr, vx + vr, vy + vr))
     silk = []
     for fp in board.GetFootprints():
         for g in fp.GraphicalItems():
@@ -1934,21 +1939,27 @@ def tidy_silk(board, plan: dict) -> None:
         cx, cyy = (x0 + x1) / 2, (y0 + y1) / 2
         th = mm(size)
         tw = 0.75 * th * len(ref.GetText()) + 0.2
-        cands = [(cx, y0 - th / 2 - 0.1, 0), (cx, y1 + th / 2 + 0.1, 0),
-                 (x0 - tw / 2 - 0.1, cyy, 0), (x1 + tw / 2 + 0.1, cyy, 0),
-                 (x0 - th / 2 - 0.1, cyy, 90), (x1 + th / 2 + 0.1, cyy, 90)]
+        cands = []
+        for sh in SILK_SHIFTS:                     # centred first, then slid along the side
+            cands += [(cx + sh, y0 - th / 2 - 0.1, 0), (cx + sh, y1 + th / 2 + 0.1, 0),
+                      (x0 - tw / 2 - 0.1, cyy + sh, 0), (x1 + tw / 2 + 0.1, cyy + sh, 0),
+                      (x0 - th / 2 - 0.1, cyy + sh, 90), (x1 + th / 2 + 0.1, cyy + sh, 90)]
         placed = False
         for tx, ty, ang in cands:
-            w_, h_ = (tw, th) if ang == 0 else (th, tw)
-            box = (tx - w_ / 2, ty - h_ / 2, tx + w_ / 2, ty + h_ / 2)
-            if box[0] < ex0 or box[1] < ey0 or box[2] > ex1 or box[3] > ey1:
-                continue
-            if any(overlaps(box, o, gap) for o in pads + silk + texts + holes):
-                continue
             ref.SetTextAngleDegrees(ang)
             ref.SetPosition(pcbnew.VECTOR2I(MM(tx), MM(ty)))
             ref.SetHorizJustify(pcbnew.GR_TEXT_H_ALIGN_CENTER)
             ref.SetVertJustify(pcbnew.GR_TEXT_V_ALIGN_CENTER)
+            try:                                   # the strokes as drawn, not an estimate
+                ib = ref.GetEffectiveTextShape().BBox()
+                box = (mm(ib.GetLeft()), mm(ib.GetTop()), mm(ib.GetRight()), mm(ib.GetBottom()))
+            except Exception:
+                w_, h_ = (tw, th) if ang == 0 else (th, tw)
+                box = (tx - w_ / 2, ty - h_ / 2, tx + w_ / 2, ty + h_ / 2)
+            if box[0] < ex0 or box[1] < ey0 or box[2] > ex1 or box[3] > ey1:
+                continue
+            if any(overlaps(box, o, gap) for o in pads + silk + texts + holes):
+                continue
             texts.append(box)
             placed = True
             break
@@ -2029,7 +2040,6 @@ def do_import(plan: dict) -> None:
         t_split += split_t_junctions(board)       # splitting can leave a sliver past the T: then clean
         dangling += remove_dangling(board)
     dangling += remove_dangling(board, stubs=True)
-    hidden = tidy_silk(board, plan)
     import emi
     gnd = board.FindNet(plan.get("gnd_net", "GND"))
     keepback = emi.pair_keepback(board, plan, max(0.5, 3 * min([dp["gap"] for dp in plan.get("diff_pairs", [])] or [0.2])))
@@ -2071,6 +2081,10 @@ def do_import(plan: dict) -> None:
         filler = pcbnew.ZONE_FILLER(board)
         filler.Fill(board.Zones())
         board.BuildConnectivity()
+    hidden = tidy_silk(board, plan)                # last: every via (stitching too) is in place
+    import fabdata
+    silk_issues = fabdata.silk_check(board)
+    assembly = fabdata.assembly(board)
     rpath = emi.return_path(board, plan)
     layout = layout_check.check(board, plan)
     sim = sim_inputs(board, plan)
@@ -2086,7 +2100,7 @@ def do_import(plan: dict) -> None:
                       "hidden_refs": hidden, "trimmed_ends": trimmed, "removed_dangling": dangling, "t_junctions_split": t_split,
                       "widened_power": widened, "gnd_poured": poured, "stitch_vias": stitched,
                       "pour_keepback": keepback, "return_path": rpath, "layout": layout, "repaired": repaired,
-                      "sim": sim, "dead_vias": dead_vias,
+                      "sim": sim, "dead_vias": dead_vias, "silk_issues": silk_issues, "assembly": assembly,
                       "net_length": {k: round(v, 2) for k, v in per_net.items()}}))
 
 

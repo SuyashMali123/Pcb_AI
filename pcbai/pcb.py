@@ -78,6 +78,8 @@ class PcbReport:
     thermal: list = field(default_factory=list)
     plan: dict = field(default_factory=dict)
     sim: dict = field(default_factory=dict)
+    assembly: object = None          # pcbai.assembly.Assembly: BOM/placement files and their checks
+    mechanical: object = None        # pcbai.mechanical.Mech: heights, 3D models, enclosure fit
 
 
 # ----------------------------------------------------------------------------- tools
@@ -734,9 +736,45 @@ def build_pcb(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: 
         for f in kept.iterdir():
             shutil.copy2(f, out_dir / f.name)
         shutil.rmtree(kept, ignore_errors=True)
+    for it in best.routing.get("silk_issues", []):
+        best.warnings.append(f"silkscreen: {it['ref']} reference {it['issue']}")
     if outputs:
         best.outputs = fabrication_outputs(best.pcb, sch, int(best.plan["board"]["layers"]))
+        assembly_and_mechanics(d, best, out_dir, name)
     return best
+
+
+def assembly_and_mechanics(d: Design, rep: PcbReport, out_dir: Path, name: str) -> None:
+    """Board-house assembly files + assembly map, then the 3D check of the exported STEP."""
+    from pcbai import assembly, mechanical
+    rows = rep.routing.get("assembly", [])
+    if not rows:
+        return
+    cfg = d.spec.get("assembly") or {}
+    fab = out_dir / "fab"
+    a = assembly.write_jlc(rows, d.circ, fab, name, cfg, fab / f"{name}-pos.csv")
+    png = assembly.assembly_map(rows, rep.plan["board"], out_dir / f"{name}_assembly.png")
+    if png:
+        a.files.append(png)
+    rep.assembly = a
+    rep.outputs += [f for f in a.files if f not in rep.outputs]
+    rep.problems += a.problems
+    rep.warnings += a.warnings
+    step = out_dir / f"{name}.step"
+    if not step.exists():
+        rep.warnings.append("mechanical: no STEP export, heights and enclosure fit not checked")
+        return
+    refs = {r["ref"]: r["side"] for r in rows if r["pads"] and not r["dnp"]}
+    try:
+        m = mechanical.check(step, refs, d.spec.get("mechanical") or {},
+                             float(rep.plan["board"].get("thickness", 1.6)),
+                             {r["ref"] for r in rows if r.get("has_model", True)})
+    except Exception as exc:                 # an unreadable STEP must not lose the board
+        rep.warnings.append(f"mechanical: STEP check failed ({exc})")
+        return
+    rep.mechanical = m
+    rep.problems += m.problems
+    rep.warnings += m.warnings
 
 
 def _build_once(d: Design, out_dir: Path, name: str, sch: Path | None, libraries: dict[str, Path] | None,

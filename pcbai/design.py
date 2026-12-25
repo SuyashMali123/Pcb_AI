@@ -1101,6 +1101,8 @@ def build_circuit(spec: dict, extra_libs: list[Path] | None = None) -> Design:
                  }.get(recipe, f"{e.get('role', 'Part')} ({e.get('mpn')})")
         circ.blocks[blk] = title[:1].upper() + title[1:]
         fields = {"MPN": e["mpn"]} if e.get("mpn") else {}
+        if e.get("lcsc"):
+            fields["LCSC"] = str(e["lcsc"])       # the assembler's stock number (JLCPCB)
         ref = circ.add(re.sub(r"\d+$", "", e["ref"]) or "U", lib_id, e.get("mpn") or lib_id.split(":")[1],
                        fp, blk, ref=e["ref"], **fields)
         entries.append((recipe, ref, e))

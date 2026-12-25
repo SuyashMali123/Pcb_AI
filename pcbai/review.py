@@ -127,6 +127,44 @@ def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list
                 PASS if tps and (fids or not fine) else WARN,
                 (f"test points on {', '.join(p.value for p in tps)}" if tps else "no test points")
                 + (f"; {len(fids)} fiducials" if fids else "; no fiducials (fine-pitch parts present)" if fine else "")))
+    silk = r.get("silk_issues")
+    if silk is not None:
+        hid = r.get("hidden_refs", [])
+        out.append(("Silkscreen: references clear of pads, vias and the board edge", WARN if silk else PASS,
+                    ("all visible references clear" if not silk else
+                     "; ".join(f"{i['ref']} {i['issue']}" for i in silk))
+                    + (f"; no room for {len(hid)} references ({', '.join(hid)}): on the Fab layer only"
+                       if hid else "")))
+    asm = getattr(rep, "assembly", None)
+    if asm is not None:
+        out.append(("Assembly files: BOM and placement list (JLCPCB format)",
+                    FAIL if asm.mismatch else WARN if asm.off_centre else PASS,
+                    f"{asm.placed} parts ({asm.smd} SMD, {asm.tht} through-hole"
+                    + (f", bottom: {', '.join(asm.bottom)}" if asm.bottom else "") + ")"
+                    + (f"; only in one list: {', '.join(asm.mismatch)}" if asm.mismatch else "")
+                    + (f"; anchor off the body centre: {', '.join(f'{x} {v} mm' for x, v in asm.off_centre)}"
+                       if asm.off_centre else "")
+                    + (f"; {len(asm.no_stock)} without an LCSC number (choose them in the assembler's BOM tool "
+                       "or add `lcsc:` to the parts)" if asm.no_stock else "; every part has an LCSC number")))
+    mech = getattr(rep, "mechanical", None)
+    if mech is not None:
+        top, bot = mech.tallest("top"), mech.tallest("bottom")
+        lim = (d.spec.get("mechanical") or {})
+        over = [x for x in mech.problems if "height limit" in x]
+        out.append(("Mechanical: part heights from the 3D models", FAIL if over else WARN if mech.no_model else PASS,
+                    (f"tallest on top {top[0]} {top[1]} mm" if top else "nothing on top")
+                    + (f" (limit {lim['max_height_top_mm']} mm)" if lim.get("max_height_top_mm") is not None else "")
+                    + (f", below {bot[0]} {bot[1]} mm" if bot else "")
+                    + (f" (limit {lim['max_height_bottom_mm']} mm)" if bot and lim.get("max_height_bottom_mm")
+                       is not None else "")
+                    + (f"; no 3D model: {', '.join(sorted(mech.no_model))}" if mech.no_model else "")))
+        if mech.enclosure:
+            e = mech.enclosure
+            out.append(("Mechanical: fit in the enclosure", FAIL if e["hits"] else WARN if e["close"] else PASS,
+                        f"{Path(e['file']).name}: "
+                        + ("collides: " + ", ".join(f"{x} ({v} mm^3)" for x, v in e["hits"]) if e["hits"] else
+                           "closer than " + str(e["clearance_mm"]) + " mm: " + ", ".join(f"{x} {v} mm" for x, v in e["close"])
+                           if e["close"] else f"no collisions, nearest {e['nearest_mm']} mm")))
     missing = _supply_pins_without_cap(d)
     out.append(("Decoupling: a capacitor on every IC supply", WARN if missing else PASS,
                 "every IC supply rail has one in its block" if not missing else "; ".join(missing)))
@@ -159,6 +197,9 @@ def human_list(d, rep) -> list[str]:
         "(or estimates where marked)",
         "BOM: availability, voltage ratings and dielectric of the capacitors, alternates",
         "Silkscreen: polarity, pin 1, connector labels, board name and revision",
+        "Part orientation in the assembler's placement preview against <name>_assembly.png (red dot = pin 1): "
+        "rotations are KiCad's, and the assembler turns some packages to its reel orientation "
+        "(correct them with assembly.rotations in the spec)",
         "Test and programming access (debug header orientation, test points reachable by probes or a fixture)",
     ]
     if plan.get("diff_pairs"):

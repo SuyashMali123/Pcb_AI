@@ -333,6 +333,19 @@ def cmd_pcb(args: argparse.Namespace) -> int:
         print(f"warning: {w}")
     for pr in rep.problems:
         print(f"problem: {pr}")
+    if rep.assembly is not None:
+        a = rep.assembly
+        print(f"assembly: {a.placed} parts to place ({a.smd} SMD, {a.tht} through-hole"
+              + (f", {len(a.bottom)} on the bottom" if a.bottom else "") + "); JLCPCB BOM + placement files, "
+              f"{name}_assembly.png with pin 1 marked"
+              + (f"; {len(a.no_stock)} parts without an LCSC number" if a.no_stock else ""))
+    if rep.mechanical is not None:
+        m = rep.mechanical
+        top, bot = m.tallest("top"), m.tallest("bottom")
+        print("mechanical: tallest " + (f"{top[0]} {top[1]} mm on top" if top else "nothing on top")
+              + (f", {bot[0]} {bot[1]} mm below" if bot else "")
+              + (f"; enclosure: {len(m.enclosure['hits'])} collisions, nearest {m.enclosure['nearest_mm']} mm"
+                 if m.enclosure else ""))
     if rep.outputs:
         print(f"outputs: {len(rep.outputs)} files in {out} (fab/ holds gerbers, drill, BOM, positions)")
     from pcbai.review import write_review
