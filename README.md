@@ -351,6 +351,20 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   on a segment, and bigger ones only where small ones cannot;
 - **hole clearance**: the repair router keeps every track 0.25 mm from plated and unplated holes
   (the fab rule), not just from their copper;
+- **BGA fan-out**: a grid of round SMD balls named A1.. at 1.0 mm pitch or less is a BGA. Every
+  ball on a net gets a dog-bone: a short diagonal track to a via in the middle of its four-ball
+  square, pointing away from the package centre. Power and ground balls reach the planes through
+  it, signal balls the bottom layer, where the autorouter takes them out; the outer ring's
+  signals escape on top. Under the package a local rule allows 0.1 mm clearance (a 0.45 mm via
+  between 0.8 mm-pitch balls is 0.14 mm from them; JLCPCB's minimum is 0.09 mm), everywhere else
+  the board-wide rule holds. Decoupling capacitors of a BGA are measured to the package edge
+  (their current reaches the ball through its via and the plane). Tested with an STM32G474 in
+  TFBGA-100 (0.8 mm) on 4 layers; 0.5/0.65 mm pitch BGAs need via-in-pad (HDI) and are not
+  handled;
+- **MCU pins kept for fixed functions**: a peripheral that can sit on several pins (a UART's
+  driver enable, FDCAN, SPI) keeps off the only pins of USB, SWD and the oscillators, and the
+  peripheral instance that needs none of them is preferred, so USB still fits after CAN and
+  RS-485 have taken their pins;
 - **pairs on other layers**: where the top layer has no room, a pair drops through a via per line
   (in front of the IC, beyond its pins' escape zone, with a ground via within 2 mm for the return
   current) to an inner signal layer (6+ layers: stripline) or the bottom layer, runs coupled
@@ -434,7 +448,8 @@ in still air; the EMC figure covers the switching loops' differential mode only,
 clocks or common mode), coupled routing where a pair's pins are too crowded on every layer (it
 then goes to the autorouter with a warning), length matching on segments too short for a bump
 (a pair that is two short hops between neighbouring parts keeps its skew, with a warning),
-Ethernet chips other than the W5500, ENC28J60 and LAN8720A, BGA fan-out and length-matched buses (DDR),
+Ethernet chips other than the W5500, ENC28J60 and LAN8720A, fine-pitch BGAs (0.65 mm and below: via-in-pad),
+length-matched buses (DDR),
 blind/buried vias, the assembler's reel rotations (only the corrections you give), or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 

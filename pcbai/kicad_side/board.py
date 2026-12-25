@@ -45,6 +45,8 @@ FINE_PITCH = 0.65        # mm between pad centres: a fine-pitch IC (QFN/QFP/TSSO
 SUPPLY_STUB_MM = 0.6     # mm a fine-pitch supply pin's escape stub reaches past the pad tip
 ESCAPE_BAND_MM = 1.0     # mm past a fine-pitch signal pin's tip kept free of other nets' plane vias
 ESCAPE_PLACE_MM = 1.6    # mm past it kept free of other nets' parts: beyond the first ring of parts
+BGA_MAX_PITCH = 1.0      # mm: a grid of round SMD balls at this pitch or less is a BGA
+BGA_CLEARANCE = 0.1      # mm inside a BGA's courtyard (a local DRC rule; JLCPCB's minimum is 0.09)
 SILK_SHIFTS = (0.0, -0.6, 0.6, -1.2, 1.2)   # mm a reference may slide along its part's side
 ALIGN_SLACK_MM = 0.05    # mm a decoupling capacitor may come into a neighbour pin's escape band
 LANE_MM = 2.5         # how far in front of an IC's pair pins other parts stay clear
@@ -1123,8 +1125,74 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
                     add_track(net, px, py, ex, ey, tw)
                     signal_stubs += 1
 
+    # BGAs: every ball on a net gets a dog-bone, a short diagonal track to a via in the middle of
+    # its four-ball square, pointing away from the package centre; plane balls reach the planes
+    # through it, signal balls the bottom layer (the outer ring's signals escape on top instead)
+    bga_done: set[str] = set()
+    bga_report: dict[str, dict] = {}
+    for fp in board.GetFootprints():
+        grid = bga_grid(fp)
+        if grid is None:
+            continue
+        pitch, idx, cols, rows = grid
+        ref = fp.GetReference()
+        bx = [mm(q.GetPosition().x) for q, _ij in idx]
+        by = [mm(q.GetPosition().y) for q, _ij in idx]
+        bcx, bcy = (min(bx) + max(bx)) / 2, (min(by) + max(by)) / 2
+        vd, vdr = max(rules["min_via"], 0.45), max(rules["min_drill"], 0.2)
+        r = vd / 2
+        lclr = max(BGA_CLEARANCE, rules.get("min_clearance", 0.09)) + 0.005
+        twb = max(rules["min_track"], min(rules["track"], 0.15))
+        rep_ = {"pitch": pitch, "balls": len(idx), "dogbones": 0, "outer_signals": 0, "failed": []}
+        for pad, (i, j) in sorted(idx, key=lambda t: min(t[1][0], t[1][1], cols - 1 - t[1][0], rows - 1 - t[1][1])):
+            net = pad.GetNetname()
+            if not net or net.startswith("unconnected-"):
+                continue
+            ring = min(i, j, cols - 1 - i, rows - 1 - j)
+            if net not in plane_or_gnd and ring == 0:
+                rep_["outer_signals"] += 1
+                continue
+            px, py = mm(pad.GetPosition().x), mm(pad.GetPosition().y)
+            sx = 1.0 if px >= bcx else -1.0
+            sy = 1.0 if py >= bcy else -1.0
+            placed_ = False
+            for dx, dy in ((sx, sy), (sx, -sy), (-sx, sy), (-sx, -sy)):
+                vx, vy = px + dx * pitch / 2, py + dy * pitch / 2
+                if not (x0 + edge + r <= vx <= x0 + w - edge - r and y0 + edge + r <= vy <= y0 + h - edge - r):
+                    continue
+                if any(o.GetNetname() != net and _pad_point_dist(o, ob, vx, vy) < r + lclr for o, ofp, ob in pads
+                       if o is not pad):
+                    continue
+                if any(o is not pad and o.GetNetname() != net and _pad_seg_dist(o, ob, px, py, vx, vy) < twb / 2 + lclr
+                       for o, ofp, ob in pads):
+                    continue
+                if any(math.hypot(vx - ax, vy - ay) < r + ar + lclr for ax, ay, ar, _n in vias):
+                    continue
+                if any(n_ != net and _seg_point_dist(a_, b_, c_, d_, vx, vy) < r + hw + lclr
+                       for a_, b_, c_, d_, hw, n_ in segs_n):
+                    continue
+                add_track(net, px, py, vx, vy, twb)
+                v = pcbnew.PCB_VIA(board)
+                v.SetPosition(pcbnew.VECTOR2I(MM(vx), MM(vy)))
+                v.SetWidth(MM(vd))
+                v.SetDrill(MM(vdr))
+                v.SetNet(nets[net])
+                v.SetLocked(True)
+                board.Add(v)
+                vias.append((vx, vy, r, net))
+                joins.pop()                          # recorded once, with its via, in `made`
+                made.append({"net": net, "a": [px, py], "b": [vx, vy], "w": twb, "via": [vd, vdr],
+                             "pad": f"{ref}-{pad.GetNumber()}", "bga": True})
+                bga_done.add(f"{ref}-{pad.GetNumber()}")
+                rep_["dogbones"] += 1
+                placed_ = True
+                break
+            if not placed_:
+                rep_["failed"].append(pad.GetNumber())
+        bga_report[ref] = rep_
+
     # differential pairs next, before any via can land in their way
-    pre_done: set[str] = set()
+    pre_done: set[str] = set(bga_done)
     pair_report: list = []
     if plan.get("diff_pairs"):
         import types
@@ -1388,7 +1456,50 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             near = min(cands, key=lambda m: math.hypot(m["a"][0] - px, m["a"][1] - py))
             pairs.append([net, pin, near["pad"]])
     return {"fanout_vias": done, "fanout_failed": [f[1] for f in failed], "route_pairs": pairs,
-            "diff_pairs": pair_report, "thermal_vias": thermal_vias, "thermal_pads": thermal_pads}
+            "diff_pairs": pair_report, "thermal_vias": thermal_vias, "thermal_pads": thermal_pads,
+            "bga": bga_report}
+
+
+def _round_pad(o):
+    """(x, y, radius) of a circular pad, else None."""
+    try:
+        shape = o.GetShape(pcbnew.F_Cu)
+    except TypeError:
+        shape = o.GetShape()
+    if shape != pcbnew.PAD_SHAPE_CIRCLE:
+        return None
+    return mm(o.GetPosition().x), mm(o.GetPosition().y), mm(o.GetSize().x) / 2
+
+
+def _pad_point_dist(o, ob, x, y) -> float:
+    c = _round_pad(o)
+    return max(0.0, math.hypot(x - c[0], y - c[1]) - c[2]) if c else _box_point_dist(ob, x, y)
+
+
+def _pad_seg_dist(o, ob, ax, ay, bx, by) -> float:
+    c = _round_pad(o)
+    return max(0.0, _seg_point_dist(ax, ay, bx, by, c[0], c[1]) - c[2]) if c else _box_seg_dist(ob, ax, ay, bx, by)
+
+
+def bga_grid(fp):
+    """(pitch, [(pad, (column, row))], columns, rows) for a ball grid array, else None: round SMD
+    pads named like A1..AB22 on a square grid of BGA_MAX_PITCH or less."""
+    import re
+    balls = [q for q in fp.Pads() if q.GetAttribute() == pcbnew.PAD_ATTRIB_SMD
+             and re.fullmatch(r"[A-Z]{1,2}\d{1,2}", q.GetNumber() or "")]
+    if len(balls) < 16 or len(balls) < 0.8 * len(list(fp.Pads())):
+        return None
+    if any(abs(q.GetSize().x - q.GetSize().y) > MM(0.01) for q in balls):
+        return None
+    pts = [(mm(q.GetPosition().x), mm(q.GetPosition().y)) for q in balls]
+    pitch = min(math.hypot(a[0] - b[0], a[1] - b[1]) for i, a in enumerate(pts) for b in pts[i + 1:i + 40])
+    if pitch > BGA_MAX_PITCH + 1e-6 or pitch < 0.3:
+        return None
+    x0, y0 = min(p[0] for p in pts), min(p[1] for p in pts)
+    idx = [(q, (round((x - x0) / pitch), round((y - y0) / pitch))) for q, (x, y) in zip(balls, pts)]
+    cols = max(i for _q, (i, _j) in idx) + 1
+    rows = max(j for _q, (_i, j) in idx) + 1
+    return pitch, idx, cols, rows
 
 
 def _escape_paths(board, skip_nets: set[str],

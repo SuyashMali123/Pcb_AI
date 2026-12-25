@@ -120,6 +120,16 @@ class TestDrc(unittest.TestCase):
         self.assertEqual(s["footprint_internal"], {"errors": 0, "warnings": 1, "types": ["warning:hole_clearance"]})
         self.assertEqual(s["unconnected"]["errors"], 0)
 
+    def test_rules_file_values_have_units(self):
+        """KiCad 10 drops the whole .kicad_dru on one value without a unit, silently."""
+        import re
+        from pcbai.pcb import DRU, bga_rules, pair_rules
+        pairs = [{"kind": "USB", "z_target": 90, "layers": {"F.Cu": {"w": 0.29, "gap": 0.2, "model": "microstrip"}}}]
+        text = DRU + pair_rules(pairs) + bga_rules([{"ref": "U1", "footprint": "Package_BGA:TFBGA-100"}])
+        self.assertIn("BGA fan-out under U1", text)
+        self.assertEqual(re.findall(r"\((?:min|max|opt) [\d.]+\)", text), [])
+        self.assertEqual(text.count("("), text.count(")"))
+
     def test_cleaner_board_wins(self):
         from pcbai.pcb import PcbReport, _badness
         a, b = PcbReport(Path("a")), PcbReport(Path("b"))

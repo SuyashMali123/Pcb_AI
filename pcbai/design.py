@@ -208,24 +208,44 @@ def mcu_functions(d: Design) -> dict[str, list[tuple[str, str]]]:
     return out
 
 
+# functions with one fixed pin each: a peripheral that can sit elsewhere keeps off those pins
+SCARCE_FUNCS = {"USB_DP", "USB_DM", "SYS_SWDIO", "SYS_SWCLK", "SYS_JTMS", "SYS_JTCK", "RCC_OSC_IN", "RCC_OSC_OUT",
+                "RCC_OSC32_IN", "RCC_OSC32_OUT", "ETH_REF_CLK"}
+
+
 def assign_pins(d: Design, patterns: list[str], label: str) -> dict[str, tuple[str, str]]:
     """Find one peripheral instance providing every function in patterns ('I2C{n}_SCL').
 
     Returns {pattern: (pin number, alternate)} using pins not used yet."""
     funcs = mcu_functions(d)
+    pin_funcs: dict[str, set[str]] = {}
+    for func, opts in funcs.items():
+        for p_, _a in opts:
+            pin_funcs.setdefault(p_, set()).add(func)
+
+    def scarce(pin: str, name: str) -> bool:     # the pin is the only way to some other fixed function
+        return name not in SCARCE_FUNCS and bool(pin_funcs.get(pin, set()) & SCARCE_FUNCS)
+    best = None                       # the instance that needs the fewest fixed-function pins
     for n in ["", *range(1, 10)]:
         got: dict[str, tuple[str, str]] = {}
         taken = set(d.used_pins)
         for pat in patterns:
             name = pat.format(n=n)
-            choice = next(((p, a) for p, a in funcs.get(name, []) if p not in taken), None)
+            opts = sorted(funcs.get(name, []), key=lambda t: scarce(t[0], name))
+            choice = next(((p, a) for p, a in opts if p not in taken), None)
             if choice is None:
                 break
             got[pat] = choice
             taken.add(choice[0])
         if len(got) == len(patterns):
-            d.used_pins |= {p for p, _a in got.values()}
-            return got
+            cost = sum(scarce(p_, pat.format(n=n)) for pat, (p_, _a) in got.items())
+            if best is None or cost < best[0]:
+                best = (cost, got)
+            if cost == 0:
+                break
+    if best is not None:
+        d.used_pins |= {p for p, _a in best[1].values()}
+        return best[1]
     raise DesignError(f"{d.circ.parts[d.mcu].value}: no free pins provide {label} ({', '.join(patterns)})")
 
 

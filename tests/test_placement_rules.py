@@ -241,5 +241,50 @@ class TestEscapeBands(unittest.TestCase):
         self.assertTrue(b.overlaps(cap, wide, 0.0))          # any other part keeps the full clearance
 
 
+class TestBgaGrid(unittest.TestCase):
+    """Ball grid arrays are recognised from their pads: round SMD balls named A1.., on a grid."""
+    def _fp(self, cols, rows, pitch, names=True, size=0.4):
+        b = _import("board")
+
+        class V:
+            def __init__(self, x, y):
+                self.x, self.y = x, y
+
+        class Pad:
+            def __init__(self, num, x, y):
+                self.num, self.pos = num, V(int(x * 1e6), int(y * 1e6))
+
+            def GetAttribute(self):
+                return b.pcbnew.PAD_ATTRIB_SMD
+
+            def GetNumber(self):
+                return self.num
+
+            def GetSize(self):
+                return V(int(size * 1e6), int(size * 1e6))
+
+            def GetPosition(self):
+                return self.pos
+        letters = "ABCDEFGHJKLMNPRTUVWY"
+        pads = [Pad(f"{letters[j]}{i + 1}" if names else str(j * cols + i + 1), 100 + i * pitch, 100 + j * pitch)
+                for j in range(rows) for i in range(cols)]
+        return b, types.SimpleNamespace(Pads=lambda: pads)
+
+    def test_tfbga(self):
+        b, fp = self._fp(10, 10, 0.8)
+        pitch, idx, cols, rows = b.bga_grid(fp)
+        self.assertAlmostEqual(pitch, 0.8, places=6)
+        self.assertEqual((cols, rows, len(idx)), (10, 10, 100))
+        self.assertIn((9, 9), {ij for _p, ij in idx})
+
+    def test_not_bga(self):
+        b, fp = self._fp(10, 10, 1.27)                     # too coarse for a BGA
+        self.assertIsNone(b.bga_grid(fp))
+        b, fp = self._fp(10, 10, 0.8, names=False)         # numbered pads: a QFN/QFP, not balls
+        self.assertIsNone(b.bga_grid(fp))
+        b, fp = self._fp(3, 3, 0.8)                        # too few balls
+        self.assertIsNone(b.bga_grid(fp))
+
+
 if __name__ == "__main__":
     unittest.main()

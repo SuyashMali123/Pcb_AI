@@ -405,6 +405,22 @@ def pair_on_layer(z: float, geo: tuple, gap0: float, wmin: float) -> dict | None
     return None
 
 
+BGA_CLEARANCE = 0.1      # mm between items inside a BGA's courtyard (dog-bone vias between 0.8 mm balls)
+
+
+def bga_rules(parts: list[dict], fab_min: float = 0.09) -> str:
+    """A local clearance under each BGA: a via in the middle of four 0.8 mm-pitch balls is 0.14 mm
+    from them, under the board-wide clearance but above the fab's minimum."""
+    clr = max(BGA_CLEARANCE, fab_min)
+    out = []
+    for q in parts:
+        if "BGA" in (q.get("footprint") or "").upper():
+            out.append(f'(rule "BGA fan-out under {q["ref"]}"\n'
+                       f'  (condition "A.intersectsCourtyard(\'{q["ref"]}\') && B.intersectsCourtyard(\'{q["ref"]}\')")\n'
+                       f'  (constraint clearance (min {clr:g}mm)))\n')
+    return "".join(out)
+
+
 def pair_rules(diff_pairs: list[dict]) -> str:
     """KiCad custom rules: each pair class's width and gap on every signal layer, so KiCad's
     router uses the impedance geometry of whichever layer the pair is on and DRC checks it."""
@@ -790,6 +806,10 @@ def _build_once(d: Design, out_dir: Path, name: str, sch: Path | None, libraries
     placed = run_kicad_side("place", plan_file, out_dir, extra)
     rep.placed = placed.get("placed", {})
     rep.routing["fanout_vias"] = placed.get("fanout_vias", 0)
+    rep.routing["bga"] = placed.get("bga", {})
+    for ref, b in rep.routing["bga"].items():
+        if b["failed"]:
+            rep.warnings.append(f"BGA {ref}: no room for a dog-bone via at balls {', '.join(b['failed'])}")
     if placed.get("fanout_failed"):
         rep.warnings.append("no room for a plane via at " + ", ".join(placed["fanout_failed"]) +
                             "; routed to the nearest pad of the same net instead")
@@ -831,7 +851,7 @@ def _build_once(d: Design, out_dir: Path, name: str, sch: Path | None, libraries
     strip_plane_nets(Path(plan["dsn"]), set(plan["planes"].values()), keep)
     # every GND pad also has its own via to the plane, so the outer pours are a second path:
     # one thermal spoke there is enough when tracks block the others
-    (out_dir / f"{name}.kicad_dru").write_text(DRU + pair_rules(plan.get("diff_pairs", [])), encoding="utf-8")
+    (out_dir / f"{name}.kicad_dru").write_text(DRU + pair_rules(plan.get("diff_pairs", [])) + bga_rules(plan["parts"], plan["rules"].get("min_clearance", 0.09)), encoding="utf-8")
     pro = out_dir / f"{name}.kicad_pro"
     if not pro.exists():
         pro.write_text(json.dumps({"meta": {"filename": pro.name, "version": 1}}, indent=2) + "\n", encoding="utf-8")
@@ -849,7 +869,7 @@ def _build_once(d: Design, out_dir: Path, name: str, sch: Path | None, libraries
             shutil.copyfile(placed_pcb, rep.pcb)
         log = route(dsn, Path(plan["ses"]), passes=passes)
         (out_dir / f"{name}_freerouting.log").write_text(log, encoding="utf-8")
-        rep.routing = {k: rep.routing[k] for k in ("fanout_vias", "diff_pairs", "thermal_vias", "thermal_pads")
+        rep.routing = {k: rep.routing[k] for k in ("fanout_vias", "diff_pairs", "thermal_vias", "thermal_pads", "bga")
                        if k in rep.routing}
         rep.routing.update(run_kicad_side("import", plan_file, out_dir, extra))
         rep.routing["routing_layers"] = [l for l in copper_layers(plan["board"]["layers"])

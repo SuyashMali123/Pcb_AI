@@ -145,9 +145,23 @@ def check(board, plan: dict) -> list[dict]:
         out.append({"kind": kind, "ref": ref, "target": target, "dist_mm": round(d, 2), "limit_mm": limit,
                     "ok": d <= limit + 1e-6, "note": note})
 
+    # BGAs: inner balls are reached through their dog-bone via and the plane, so each small
+    # capacitor on a BGA rail is measured to the package edge (courtyard)
+    bgas = {}
+    for fp in board.GetFootprints():
+        if fp.GetReference() in ics and "BGA" in str(fp.GetFPID().GetLibItemName()).upper():
+            cy = fp.GetCourtyard(pcbnew.F_CrtYd)
+            bb = cy.BBox() if cy.OutlineCount() else fp.GetBoundingBox(False)
+            bgas[fp.GetReference()] = ("", "", mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
+    for u, edge in bgas.items():
+        for rail in sorted({p[1] for p in pads[u] if p[0] in supply.get(u, []) and p[1] != gnd}):
+            for r, c in sorted(caps.items()):
+                if c[0][1] == rail and 0 < c[1] <= SMALL_CAP_F and block.get(r) == block.get(u):
+                    item("decoupling", r, f"{u} package edge ({rail})", dist(c[0], edge), PIN_CAP_MM,
+                         "BGA: measured to the package; the ball is reached through its via and the plane")
     # supply pins: a small capacitor within reach of each (or of a pin next to it)
     for u in ics:
-        if u in plan.get("esd_parts", []):
+        if u in plan.get("esd_parts", []) or u in bgas:
             continue
         sup = [p for p in pads[u] if p[0] in supply.get(u, []) and p[1] != gnd]
         served: list[tuple] = []

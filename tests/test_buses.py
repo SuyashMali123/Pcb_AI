@@ -129,5 +129,20 @@ class TestStripline(unittest.TestCase):
             self.assertIn("(use_layer F.Cu B.Cu)", dsn.read_text())
 
 
+@unittest.skipUnless(HAVE_LIBS, "KiCad libraries not installed")
+class TestScarcePins(unittest.TestCase):
+    def test_usb_pins_kept_free(self):
+        """STM32G474: USART1's DE and FDCAN1 can sit on PA11/PA12, the only USB pins: the
+        transceivers take other instances or pins, so USB still fits."""
+        from pcbai.design import build_circuit
+        spec = dict(BUS_SPEC, parts=[dict(p, mpn="STM32G474VEH6") if p["ref"] == "U1" else p
+                                     for p in BUS_SPEC["parts"]])
+        d = build_circuit(spec)
+        alts = set(d.circ.parts["U1"].alternates.values())
+        self.assertTrue({"USB_DP", "USB_DM"} <= alts, alts)
+        self.assertTrue(any(a.startswith("FDCAN") for a in alts))
+        self.assertTrue(any(a.endswith("_DE") for a in alts))
+
+
 if __name__ == "__main__":
     unittest.main()
