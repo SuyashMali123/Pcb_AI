@@ -260,7 +260,11 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
 - **placement quality**: parts are placed by priority: small decoupling capacitors on the IC's
   supply pins (symbol type power_in, never EN or sense pins) and a buck's input capacitors
   first, then its inductor (pulled hard to the switch pin), then the feedback divider (pulled to
-  FB), then the rest. The finished board is measured pad edge to pad edge: decoupling <= 2 mm
+  FB), then the rest. A decoupling capacitor goes to the supply pin of the IC it serves, even
+  when its block is anchored on a connector that carries the same rail, and it is tried first at
+  exact spots straight out from that pin, slid sideways in 0.05 mm steps, so it fits a supply pin
+  between two pairs' lanes (the lanes hold the pair's tracks and clearance; a part keeps its
+  copper, not its courtyard, out of them). The finished board is measured pad edge to pad edge: decoupling <= 2 mm
   from each supply pin, buck small input capacitor <= 2 mm and bulk <= 3 mm from VIN, inductor
   <= 2 mm from SW, feedback divider <= 3 mm from FB, bulk capacitors <= 6 mm, crystal <= 4 mm;
   anything over is a warning with the distance;
@@ -291,7 +295,7 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   capacitors, damping resistors) are placed side by side with their pins level, and the pair is
   routed through them as one; nothing else may sit in the lane where a pair leaves an IC
   (terminations go beside it), and an IC with several pairs to a connector keeps a routing
-  channel to it;
+  channel to it wide enough for the pairs plus a series part and a decoupling capacitor;
 - **pairs on other layers**: where the top layer has no room, a pair drops through a via per line
   (in front of the IC, beyond its pins' escape zone, with a ground via within 2 mm for the return
   current) to an inner signal layer (6+ layers: stripline) or the bottom layer, runs coupled

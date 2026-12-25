@@ -170,6 +170,37 @@ class TestSeriesPairs(unittest.TestCase):
         self.assertEqual(nets, {"RX_P", "RX_N"})
         self.assertAlmostEqual(lane[0], -5.0 - b.LANE_MM)  # out from the left side, where the pins are
         self.assertAlmostEqual(lane[2], -4.0)
+        # beside the outer pins: half the pair's track plus the clearance (0.1 + 0.15 here)
+        pl.plan = {"diff_pairs": [{"p": "RX_P", "n": "RX_N", "w": 0.2}], "rules": {"clearance": 0.15}}
+        (lane, _n), = pl.pair_lanes()
+        self.assertAlmostEqual(lane[1], -0.25 - 0.25)
+        self.assertAlmostEqual(lane[3], 0.25 + 0.25)
+
+    def test_decap_fits_between_two_pair_lanes(self):
+        b = _import("board")
+        # a 0402 courtyard (1.9 x 1.0) whose pads end 0.2 inside it: copper 0.6 tall
+        cap = (-0.95, -0.5, 0.95, 0.5)
+        tx_lane, rx_lane = (-10.0, -1.48, 0.0, -0.48), (-10.0, 0.48, 0.0, 1.48)    # 0.96 mm apart
+        self.assertTrue(b.overlaps(cap, tx_lane, 0.0))                       # by courtyard: no fit
+        self.assertFalse(b.overlaps(b._copper(cap), tx_lane, 0.0))           # by copper: fits
+        self.assertFalse(b.overlaps(b._copper(cap), rx_lane, 0.0))
+
+    def test_decap_spots_straight_out_from_its_pin(self):
+        class U(_FakePart):
+            def pad(self, num, x=None, y=None, rot=None):
+                return {"1": (-4.0, 0.5), "2": (-4.0, 1.0)}[num]
+
+            def box(self, x=None, y=None, rot=None):
+                return (-5.0, -5.0, 5.0, 5.0)
+
+            def center(self, x=None, y=None, rot=None):
+                return (0.0, 0.0)
+        u = U("U1", n=48)
+        b, pl = self._placer({}, {"U1": u, "C1": _FakePart("C1")})
+        spots = pl.pin_spots(pl.parts["C1"], [((-4.0, 1.0), "1", 2.0)], ["U1"])
+        self.assertIn((round(-5.0 - b.SPACING - 0.02 - 0.95, 6), 1.0), [(round(x, 6), round(y, 6)) for x, y in spots])
+        self.assertTrue(all(x < -5.0 - b.SPACING for x, _y in spots))       # clear of the IC's courtyard
+        self.assertEqual(pl.pin_spots(pl.parts["C1"], [((-4.0, 1.0), "1", 1.0)], ["U1"]), [])   # not a decap target
 
 
 if __name__ == "__main__":

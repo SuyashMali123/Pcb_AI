@@ -40,6 +40,7 @@ FP_DIRS = [os.environ.get("KICAD10_FOOTPRINT_DIR"), os.environ.get("KICAD9_FOOTP
            "/usr/local/share/kicad/footprints", "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints",
            "C:/Program Files/KiCad/10.0/share/kicad/footprints", "C:/Program Files/KiCad/9.0/share/kicad/footprints"]
 GROUND = {"GND", "GNDA", "GNDD", "GNDPWR"}
+COURTYARD_MARGIN = 0.2  # mm a courtyard extends past the copper, at least (IPC nominal 0.25)
 FINE_PITCH = 0.65        # mm between pad centres: a fine-pitch IC (QFN/QFP/TSSOP)
 SUPPLY_STUB_MM = 0.6     # mm a fine-pitch supply pin's escape stub reaches past the pad tip
 LANE_MM = 2.5         # how far in front of an IC's pair pins other parts stay clear
@@ -147,6 +148,12 @@ def _mate_key(net: str) -> str:
 
 def overlaps(a, b, gap: float = SPACING) -> bool:
     return not (a[2] + gap <= b[0] or b[2] + gap <= a[0] or a[3] + gap <= b[1] or b[3] + gap <= a[1])
+
+
+def _copper(box, margin: float = COURTYARD_MARGIN):
+    """A part's copper from its courtyard box: the lanes already hold the pair's tracks and their
+    clearance, so only the pads must stay out of them, not the courtyard margin around them."""
+    return (box[0] + margin, box[1] + margin, box[2] - margin, box[3] - margin)
 
 
 def inside(a, area) -> bool:
@@ -275,7 +282,8 @@ class Placer:
     # clusters ----------------------------------------------------------------
     def best_spot(self, p: Part, targets: list[tuple[tuple[float, float], str]], near: tuple[float, float],
                   local: list | None, use_area: bool, radius: float = 18.0, pair_ends: list | None = None,
-                  room: tuple | None = None, lane_refs: list | None = None, twin: tuple | None = None):
+                  room: tuple | None = None, lane_refs: list | None = None, twin: tuple | None = None,
+                  extra: list | None = None):
         """Best (x, y, rot) for p: its pads on each target net close to the target points.
         pair_ends: [((anchor P pad xy, anchor N pad xy), (my P pad, my N pad))] to keep in order.
         room: (anchor box, mm): keep that much space from the anchor for the pairs between them.
@@ -291,9 +299,11 @@ class Placer:
         n = int(radius / step)
         cands = sorted(((i * step, j * step) for i in range(-n, n + 1) for j in range(-n, n + 1)),
                        key=lambda d: d[0] * d[0] + d[1] * d[1])
-        for dx, dy in cands:
+        # exact spots (a decoupling capacitor straight out from its pin) before the grid
+        cands = [(ex - near[0], ey - near[1], True) for ex, ey in (extra or [])] + [(dx, dy, False) for dx, dy in cands]
+        for dx, dy, exact in cands:
             dist0 = math.hypot(dx, dy)
-            if best is not None and dist0 > best[0] + 6:
+            if not exact and best is not None and dist0 > best[0] + 6:
                 break
             x, y = near[0] + dx, near[1] + dy
             for rot in rots:
@@ -310,7 +320,7 @@ class Placer:
                     cost += (t[2] if len(t) > 2 else 1.0) * math.hypot(px - tx, py - ty)
                 cost += 0.05 * (rot % 180 != 0)
                 if lanes:            # keep out of the lanes where other pairs leave an IC
-                    cost += LANE_COST * sum(1 for ln in lanes if overlaps(box, ln, 0.0))
+                    cost += LANE_COST * sum(1 for ln in lanes if overlaps(_copper(box), ln, 0.0))
                 if room:             # a channel for the pairs and their series parts
                     ab = room[0]
                     gap = max(ab[0] - box[2], box[0] - ab[2], ab[1] - box[3], box[1] - ab[3])
@@ -355,7 +365,7 @@ class Placer:
                         continue
                     if not use_area and any(overlaps(box, o) for o in (local or [])):
                         continue
-                    c = extra + LANE_COST * sum(1 for ln in lanes if overlaps(box, ln, 0.0))
+                    c = extra + LANE_COST * sum(1 for ln in lanes if overlaps(_copper(box), ln, 0.0))
                     if best is None or c < best[0]:
                         best = (c, cx, cy, qrot)
                     break
@@ -413,9 +423,14 @@ class Placer:
                 net = self.pad_net.get((r, num))
                 if net is None:
                     continue
-                if net in a_nets and net not in GROUND:
+                decap = r.startswith("C") and len(p.geo[0][1]) == 2 and self.nets_of(r) & GROUND
+                # a decoupling capacitor serves an IC's supply pin: if the anchor has this net on
+                # no supply pin (a connector's LED or centre-tap feed), it goes to the IC that does
+                ic_owner = decap and net not in GROUND and not any(q in supply for q in a_nets.get(net, [])) and any(
+                    m != anchor and any(self.pad_net.get((m, q)) == net for q in self.plan.get("supply_pins", {}).get(m, []))
+                    for m in members)
+                if net in a_nets and net not in GROUND and not ic_owner:
                     pads = a_nets[net]
-                    decap = r.startswith("C") and len(p.geo[0][1]) == 2 and self.nets_of(r) & GROUND
                     if decap and any(q in supply for q in pads):
                         pads = [q for q in pads if q in supply]      # at a supply pin, not EN/sense
                     apad = min(pads, key=lambda q: assigned.get(q, 0))
@@ -490,12 +505,18 @@ class Placer:
                 prs = [dp for dp in self.plan.get("diff_pairs", []) if dp["p"] in mine and dp["n"] in mine]
                 need = sum(2 * dp.get("w", 0.2) + dp.get("gap", 0.2) + 0.4 for dp in prs)
                 if len(prs) > 1:
-                    room = (a.box(), need + 1.5)
+                    # the channel also holds what stands in it: a series part on the pairs and a
+                    # decoupling capacitor in front of the IC's supply pins, each with spacing
+                    two_pin = [max(q.box(0, 0, 0)[2] - q.box(0, 0, 0)[0], q.box(0, 0, 0)[3] - q.box(0, 0, 0)[1])
+                               for q2 in block_refs for q in [self.parts[q2]] if len(q.geo[0][1]) == 2]
+                    part = max(two_pin, default=1.0)
+                    room = (a.box(), need + max(1.5, 2 * (part + SPACING)))
             twin = None
             if mate and mate["mate"] not in members and mate["mate"] in rest:
                 twin = (self.parts[mate["mate"]], mate["pins"])
+            extra = self.pin_spots(p, targets, members) if r.startswith("C") and len(p.geo[0][1]) == 2 else None
             spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, pair_ends=ends, room=room,
-                                  lane_refs=members, twin=twin)
+                                  lane_refs=members, twin=twin, extra=extra)
             if spot is None:
                 spot = self.best_spot(p, targets, near, local_boxes, use_area=absolute, radius=40, pair_ends=ends,
                                       room=room, lane_refs=members, twin=twin)
@@ -530,6 +551,36 @@ class Placer:
                              f"{a.box()[3] - a.box()[1]:.1f} mm); make the board larger")
         self.cluster(block_refs)
 
+    def pin_spots(self, p: Part, targets: list, members: list[str]) -> list[tuple[float, float]]:
+        """Centres for a decoupling capacitor straight out from the supply pin it serves (its
+        heaviest target), just clear of the IC's courtyard, slid sideways in 0.05 mm steps: fine
+        enough to fit between two pair lanes, which the placement grid would step over."""
+        heavy = [t for t in targets if len(t) > 2 and t[2] >= 2.0]
+        if not heavy:
+            return []
+        (tx, ty), _num, _w = heavy[0][:3]
+        ic = next((self.parts[m] for m in members if self.parts[m].n_pads > 3 and any(
+            abs(self.parts[m].pad(q)[0] - tx) < 1e-6 and abs(self.parts[m].pad(q)[1] - ty) < 1e-6
+            for q in self.parts[m].geo[self.parts[m].rot][1])), None)
+        if ic is None:
+            return []
+        bx = ic.box()
+        cx, cy = ic.center()
+        out = []
+        dims = {(round(b[2] - b[0], 3), round(b[3] - b[1], 3)) for b in (p.box(0, 0, rot) for rot in (0, 90))}
+        horizontal = abs(tx - cx) * (bx[3] - bx[1]) >= abs(ty - cy) * (bx[2] - bx[0])
+        gap = SPACING + 0.02             # a hair over the spacing: overlaps() refuses exact equality
+        for w, h in dims:
+            for k in range(-12, 13):
+                off = 0.05 * k
+                if horizontal:
+                    x = bx[0] - gap - w / 2 if tx < cx else bx[2] + gap + w / 2
+                    out.append((x, ty + off))
+                else:
+                    y = bx[1] - gap - h / 2 if ty < cy else bx[3] + gap + h / 2
+                    out.append((tx + off, y))
+        return out
+
     def pair_lanes(self, also: list | None = None) -> list[tuple[tuple, set[str]]]:
         """Where differential pairs leave the placed ICs: (the strip in front of each pair's two
         pins, out to LANE_MM from the courtyard; the pair's nets)."""
@@ -543,7 +594,9 @@ class Placer:
                 pts = [q.pad(num) for num in pins]
                 bx = q.box()
                 xs, ys = [t[0] for t in pts], [t[1] for t in pts]
-                m = 0.35
+                # beside the outer pins: the pair's own copper and its clearance, no more (a
+                # decoupling capacitor for a supply pin between two pairs must still fit)
+                m = dp.get("w", 0.2) / 2 + float(self.plan.get("rules", {}).get("clearance", 0.15))
                 side = min((min(xs) - bx[0], "l"), (bx[2] - max(xs), "r"), (min(ys) - bx[1], "t"),
                            (bx[3] - max(ys), "b"))[1]          # the courtyard side the pins are on
                 out.append(({"l": (bx[0] - LANE_MM, min(ys) - m, min(xs), max(ys) + m),
@@ -1411,7 +1464,7 @@ def remove_dangling(board, stubs: bool = False) -> int:
         zones = [z for z in board.Zones() if not z.GetIsRuleArea()]
         gone = []
         for t in tracks:
-            if t.GetStart() == t.GetEnd():          # zero length
+            if t.GetLength() < 2000:                # zero length (or a sub-micron sliver)
                 gone.append(t)
                 continue
             if t.GetLength() < t.GetWidth():

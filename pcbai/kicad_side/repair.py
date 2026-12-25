@@ -497,6 +497,7 @@ def plane_orphans(board, plan: dict, nets: dict, keep: list) -> list[dict]:
     a MagJack, or a pin cut off by a keepout): join each to copper of the same net that touches
     the pour, with a track on the outer layers. Call with the zones filled."""
     plane_nets = (set(plan.get("planes", {}).values()) | {plan.get("gnd_net", "GND")}) - {None}
+    pair_nets = {n for dp in plan.get("diff_pairs", []) for n in (dp["p"], dp["n"])}
     layers = [pcbnew.F_Cu, pcbnew.B_Cu]
     report = []
     for net in sorted(plane_nets):
@@ -541,7 +542,51 @@ def plane_orphans(board, plan: dict, nets: dict, keep: list) -> list[dict]:
                     report.append({"net": net, "ok": True, "plane_feed": True, "from": _rel(pa), "to": _rel(pb)})
                     break
             if path is None:
-                report.append({"net": net, "ok": False, "plane_feed": True, "from": _rel(pa), "to": _rel(pb)})
-                break
+                rip = _feed_with_ripup(board, plan, net, nets, keep, layers, orphans[0], plane, pa, pb, tw,
+                                       plane_nets | pair_nets)
+                if rip is None:
+                    report.append({"net": net, "ok": False, "plane_feed": True, "from": _rel(pa), "to": _rel(pb)})
+                    break
+                report.append({"net": net, "ok": True, "plane_feed": True, "from": _rel(pa), "to": _rel(pb),
+                               "ripped_up": rip})
             board.BuildConnectivity()
     return report
+
+
+def _feed_with_ripup(board, plan, net, nets, keep, layers, orphan, plane, pa, pb, tw, protected):
+    """A boxed-in plane feed: the other nets' segments in its way come out, the feed is drawn,
+    they are routed again; if any cannot be, everything goes back. Returns the nets ripped up,
+    or None."""
+    x0, x1 = min(pa[0], pb[0]) - MARGIN, max(pa[0], pb[0]) + MARGIN
+    y0, y1 = min(pa[1], pb[1]) - MARGIN, max(pa[1], pb[1]) + MARGIN
+    for margin in (0.8, 1.6, 3.0):
+        ripped = _blockers(board, net, pa, pb, margin, protected)
+        if not ripped:
+            continue
+        victims = sorted({t.GetNetname() for t in ripped})
+        for t in ripped:
+            keep.append(t)
+            board.Remove(t)
+        new: list = []
+        grid = Grid(board, plan, net, x0, y0, x1, y1, tw, layers)
+        near = [it for it in plane if x0 <= it[3][0] <= x1 and y0 <= it[3][1] <= y1]
+        starts = _ends(grid, orphan, layers, None)
+        goals = _ends(grid, near, layers, None)
+        path = grid.search(starts, goals) if starts and goals else None
+        ok = path is not None
+        if ok:
+            new += _draw(board, grid, path, nets[net], tw, keep)
+            board.BuildConnectivity()
+            for v in victims:
+                vok, _rep, _g = _connect(board, plan, v, nets, keep, layers, new)
+                ok = ok and vok
+                if not ok:
+                    break
+        if ok:
+            return victims
+        for t in new:
+            board.Remove(t)
+        for t in ripped:
+            board.Add(t)
+        board.BuildConnectivity()
+    return None
