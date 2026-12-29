@@ -236,8 +236,10 @@ assembler and the enclosure need:
   KiCad's footprint generator knows by name (VQFN-16 3x3, VQFN-24 4x4, ...) gets its real model
   from the generator's CadQuery script; otherwise a box over the fabrication outline, as high as
   the part's `height_mm` (or `mechanical: {heights: {J2: 13.5}}`), or 1.0 mm for a QFN/DFN/SON/LGA
-  (their upper bound), reported as a placeholder. A connector with no height given stays without
-  a model, with a warning asking for one. The models go to `pcbai_lib/` beside the board and the
+  (their upper bound), reported as a placeholder. Parts whose height was read off the maker's
+  drawing (the HR911105A MagJack: 13.30 mm, HanRun datasheet rev A/6) get an envelope box of that
+  height without a warning. A connector with no height known stays without a model, with a
+  warning asking for one. The models go to `pcbai_lib/` beside the board and the
   footprints point there through `${KIPRJMOD}`. With `mechanical: {enclosure: case.step,
   board_at_mm: [x, y, z], board_rotate_deg: 0, clearance_mm: 0.5}` (where the board's lower-left
   bottom corner sits in the enclosure's coordinates) every part and the board are intersected

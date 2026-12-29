@@ -157,7 +157,8 @@ def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list
                     + (f", below {bot[0]} {bot[1]} mm" if bot else "")
                     + (f" (limit {lim['max_height_bottom_mm']} mm)" if bot and lim.get("max_height_bottom_mm")
                        is not None else "")
-                    + (f"; no 3D model: {', '.join(sorted(mech.no_model))}" if mech.no_model else "")))
+                    + (f"; no 3D model: {', '.join(sorted(mech.no_model))}" if mech.no_model else "")
+                    + "".join(f"; {n}" for n in rep.routing.get("models_notes", []))))
         if mech.enclosure:
             e = mech.enclosure
             out.append(("Mechanical: fit in the enclosure", FAIL if e["hits"] else WARN if e["close"] else PASS,

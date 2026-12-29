@@ -8,7 +8,7 @@ enclosure check misses it. For each such model, in order:
 1. the package is in KiCad's footprint generator data (data/raw/kfg-kicad9): build the real
    model (body, leads, pin-1 mark) with the generator's own CadQuery script;
 2. otherwise a plain box over the footprint's fabrication outline, as tall as the spec part's
-   `height_mm`, or for a QFN/DFN/SON/LGA 1.0 mm (the upper bound of those packages); the
+   `height_mm`, or the manufacturer's drawing (KNOWN_HEIGHTS), or for a QFN/DFN/SON/LGA 1.0 mm (the upper bound of those packages); the
    report says it is a placeholder;
 3. otherwise (a connector, a module: no height known) nothing, and the report asks for
    `height_mm`.
@@ -32,6 +32,12 @@ import yaml
 from pcbai.kicadlib import footprint_index, model_dir
 
 PREFIX = "${KIPRJMOD}/pcbai_lib"
+# Body heights read off manufacturers' drawings, for library footprints with no 3D model.
+# footprint name -> (height above the PCB in mm, where the number comes from)
+KNOWN_HEIGHTS = {
+    "RJ45_Hanrun_HR911105A_Horizontal": (13.30, "HanRun HR911105A datasheet rev A/6, side view C = 13.30 mm "
+                                                "(A 21.20 x B 16.00 mm body, +/-0.25)"),
+}
 NO_LEAD_HEIGHT_MM = 1.0              # QFN/DFN/SON/LGA: 0.55..1.0 mm; take the top as a safe bound
 NO_LEAD_RE = re.compile(r"(?:^|[_-])(?:V|W|U|X|T)?(?:QFN|DFN|SON|LGA)", re.I)
 MODEL_RE = re.compile(r'\(model\s+"([^"]+)"')
@@ -49,6 +55,7 @@ XY_RE = re.compile(r"\(xy\s+(-?[\d.]+)\s+(-?[\d.]+)\)")
 class Filled:
     made: dict[str, str] = field(default_factory=dict)      # model name -> "generator" | "box H mm"
     warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)          # filled from a datasheet drawing: no action
 
 
 def resolve(path: str, project: Path) -> Path | None:
@@ -165,6 +172,9 @@ def fill(pcb: Path, heights: dict[str, float] | None = None, generator_dir: Path
         dest = project / "pcbai_lib" / f"{lib}.3dshapes" / f"{name}.step"
         how = ""
         height = next((float(heights[r]) for r in refs if r in heights), None)
+        known = KNOWN_HEIGHTS.get(name) if height is None else None
+        if known:
+            height = known[0]
         if dest.exists():
             how = res.made.get(name, "kept")
         elif height is None and build_with_generator(name, lib, dest, generator_dir):
@@ -189,7 +199,10 @@ def fill(pcb: Path, heights: dict[str, float] | None = None, generator_dir: Path
                 continue
         res.made[name] = how
         new_text = new_text.replace(f'(model "{path}"', f'(model "{PREFIX}/{lib}.3dshapes/{name}.step"')
-        if how.startswith("box"):
+        if how.startswith("box") and known:
+            res.notes.append(f"3D model {name} ({', '.join(refs)}): the library has none; a {known[0]:g} mm "
+                             f"envelope box over the fabrication outline stands in ({known[1]})")
+        elif how.startswith("box"):
             res.warnings.append(f"3D model {name} ({', '.join(refs)}): the library has none, so a placeholder "
                                 f"{how.removeprefix('box ')} high box over the fabrication outline stands in; give "
                                 f"height_mm for the real height")

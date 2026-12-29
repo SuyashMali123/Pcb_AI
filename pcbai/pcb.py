@@ -791,6 +791,7 @@ def fill_models(d: Design, rep: PcbReport) -> None:
         rep.warnings.append(f"3D models: could not fill missing models ({exc})")
         return
     rep.routing["models_made"] = got.made
+    rep.routing["models_notes"] = got.notes
     rep.warnings += got.warnings
 
 

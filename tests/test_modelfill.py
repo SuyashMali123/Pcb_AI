@@ -56,7 +56,12 @@ class TestFill(unittest.TestCase):
             text = BOARD
             if not (lib / "Connector_RJ.3dshapes/RJ45_Hanrun_HR911105A_Horizontal.step").exists():
                 pcb.write_text(text)
-                r = modelfill.fill(pcb, {}, generator_dir=Path(tmp) / "none")
+                saved = dict(modelfill.KNOWN_HEIGHTS)
+                modelfill.KNOWN_HEIGHTS.clear()
+                try:                         # no height anywhere: ask for one
+                    r = modelfill.fill(pcb, {}, generator_dir=Path(tmp) / "none")
+                finally:
+                    modelfill.KNOWN_HEIGHTS.update(saved)
                 self.assertTrue(any("RJ45" in w and "height" in w for w in r.warnings), r.warnings)
                 r = modelfill.fill(pcb, {"J2": 13.5}, generator_dir=Path(tmp) / "none")
                 self.assertEqual(r.made["RJ45_Hanrun_HR911105A_Horizontal"], "box 13.5 mm")
@@ -68,6 +73,17 @@ class TestFill(unittest.TestCase):
                 out = pcb.read_text()
                 self.assertIn('(model "${KIPRJMOD}/pcbai_lib/Connector_RJ.3dshapes/RJ45_Hanrun', out)
                 self.assertIn("${KICAD10_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0402", out)   # present: untouched
+
+    def test_known_height_from_datasheet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb = Path(tmp) / "b.kicad_pcb"
+            if (model_dir() / "Connector_RJ.3dshapes/RJ45_Hanrun_HR911105A_Horizontal.step").exists():
+                self.skipTest("the installed library has this model")
+            pcb.write_text(BOARD)
+            r = modelfill.fill(pcb, {}, generator_dir=Path(tmp) / "none")
+            self.assertEqual(r.made["RJ45_Hanrun_HR911105A_Horizontal"], "box 13.3 mm")
+            self.assertFalse([w for w in r.warnings if "RJ45" in w], r.warnings)
+            self.assertTrue(any("datasheet" in n for n in r.notes), r.notes)
 
     @unittest.skipUnless((DEFAULT_GENERATOR_DIR / "src/generators/generate.py").is_file(), "generator not fetched")
     def test_generator_model(self):
