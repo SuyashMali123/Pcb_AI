@@ -172,6 +172,7 @@ ROLE_RECIPES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bcan\b.*transceiver|can.?fd|can bus|\bcan\b", re.I), "can"),
     (re.compile(r"rs.?485|rs.?422", re.I), "rs485"),
     (re.compile(r"ethernet|\bw5500\b|\bmac\b|\bphy\b", re.I), "ethernet"),
+    (re.compile(r"\bsdram\b|\bdram\b|\bram\b", re.I), "sdram"),
     (re.compile(r"sensor|eeprom|i2c", re.I), "i2c_device"),
 ]
 
@@ -204,6 +205,11 @@ def mcu_functions(d: Design) -> dict[str, list[tuple[str, str]]]:
             if m:
                 for name in (m.group(2), m.group(3)):
                     out.setdefault(m.group(1) + name, []).append((num, str(alt[1])))
+    # parts with a full-speed OTG block instead of the device-only USB block (L4, F4, F7, H7) use it
+    # as a device on the same two pins: USB_OTG_FS_DP/DM count as USB_DP/DM
+    for k in ("DP", "DM"):
+        if f"USB_{k}" not in out and f"USB_OTG_FS_{k}" in out:
+            out[f"USB_{k}"] = list(out[f"USB_OTG_FS_{k}"])
     for func in out:
         out[func].sort(key=lambda t: ("(" in t[1], int(t[0]) if t[0].isdigit() else 0))
     return out
@@ -941,6 +947,85 @@ def recipe_ethernet(d: Design, ref: str, entry: dict) -> None:
     d.interfaces.setdefault("ETH", {})["controller"] = ref
 
 
+# ------------------------------------------------------------------------ SDRAM (FMC)
+# SDR SDRAM pins -> STM32 FMC functions; {b} is the SDRAM bank (SDCKE0/SDNE0 or SDCKE1/SDNE1)
+SDRAM_FMC = [(re.compile(r"DQ(\d+)"), "FMC_D{0}"), (re.compile(r"A(\d+)"), "FMC_A{0}"),
+             (re.compile(r"BA(\d)"), "FMC_BA{0}"), (re.compile(r"CLK"), "FMC_SDCLK"),
+             (re.compile(r"CKE"), "FMC_SDCKE{b}"), (re.compile(r"CS"), "FMC_SDNE{b}"),
+             (re.compile(r"RAS"), "FMC_SDNRAS"), (re.compile(r"CAS"), "FMC_SDNCAS"), (re.compile(r"WE"), "FMC_SDNWE"),
+             (re.compile(r"LDQM|DQML|DQM0"), "FMC_NBL0"), (re.compile(r"UDQM|DQMH|DQM1"), "FMC_NBL1")]
+# length matching to the clock: SDCLK is at most ~100 MHz (HCLK/2 on an F7/H7), a period of ~10 ns;
+# 10 mm of FR-4 trace is ~70 ps (~6.7 ps/mm), under 1 % of it (pcb-ai practice, generous margin)
+SDRAM_TOL_MM = 10.0
+
+
+def recipe_sdram(d: Design, ref: str, entry: dict) -> None:
+    """SDR SDRAM (IS42S16400J, W9812G6KH, MT48LC16M16A2, ...) on the MCU's FMC: every pin to its
+    FMC function, 100n at each VDD/VDDQ pin + bulk, data and address/command length-matched to SDCLK."""
+    c = d.circ
+    blk = c.parts[ref].block
+    rail = entry.get("supply") or d.interfaces.get("mcu", {}).get("rail", "+3V3")
+    if not d.mcu:
+        raise DesignError(f"{ref} {c.parts[ref].value}: an SDRAM needs an MCU with an FMC (STM32F4x9/F7/H7)")
+    funcs = mcu_functions(d)
+    if "FMC_SDCLK" not in funcs:
+        raise DesignError(f"{ref} {c.parts[ref].value}: {c.parts[d.mcu].value} has no FMC SDRAM controller; use "
+                          "an STM32F429/F469, F7 or H7 in a package with the FMC pins")
+    sym = c.lib().get(c.parts[ref].lib_id)
+    wiring, sup = [], 0
+    for q in sym.pins:
+        name = _pin_name(q.name).upper().lstrip("~")
+        if name in ("GND", "GNDQ", "VSS", "VSSQ") or GROUND_PIN.match(name):
+            c.connect("GND", (ref, q.number))
+        elif name in ("VDD", "VDDQ") or SUPPLY_PIN.match(name):
+            c.connect(rail, (ref, q.number))
+            sup += 1
+        elif name in ("NC", "DNU"):
+            c.no_connect(ref, q.number)
+        else:
+            fn = next((tpl.format(*m.groups(), b="{b}") for rx, tpl in SDRAM_FMC if (m := rx.fullmatch(name))), None)
+            if fn is None:
+                raise DesignError(f"{ref} {c.parts[ref].value}: pin {q.name} has no FMC function")
+            wiring.append((q.number, name, fn))
+    bank = None
+    for b in (0, 1):
+        got = {}
+        taken = set(d.used_pins)
+        for _num, _name, fn in wiring:
+            f = fn.format(b=b)
+            opt = next(((p_, a) for p_, a in funcs.get(f, []) if p_ not in taken), None)
+            if opt is None:
+                break
+            got[f] = opt
+            taken.add(opt[0])
+        if len(got) == len(wiring):
+            bank = b
+            break
+    if bank is None:
+        missing = sorted({fn.format(b=0) for _n, _nm, fn in wiring} - set(funcs))
+        raise DesignError(f"{ref}: {c.parts[d.mcu].value} has no free pins for the SDRAM"
+                          + (f" (missing {', '.join(missing[:6])})" if missing else ""))
+    for num, name, fn in wiring:
+        f = fn.format(b=bank)
+        net = "SDRAM_" + f.removeprefix("FMC_").removeprefix("SD") if f.startswith("FMC_SD") else \
+            "SDRAM_" + f.removeprefix("FMC_")
+        c.connect(net, (ref, num))
+        mcu_connect(d, net, *got[f])
+        d.used_pins.add(got[f][0])
+    for _ in range(sup):
+        d.C(100e-9, blk, rail, "GND", voltage=d.rating(rail))
+    d.C(10e-6, blk, rail, "GND", voltage=d.rating(rail))
+    data = sorted({n for n in c.nets if re.fullmatch(r"SDRAM_(D\d+|NBL\d)", n)})
+    cmd = sorted({n for n in c.nets if n.startswith("SDRAM_") and n not in data and n != "SDRAM_CLK"})
+    d.length_groups += [{"name": "SDRAM data", "nets": data + ["SDRAM_CLK"], "tolerance_mm": SDRAM_TOL_MM},
+                        {"name": "SDRAM address/command", "nets": cmd + ["SDRAM_CLK"], "tolerance_mm": SDRAM_TOL_MM}]
+    d.note(blk, f"{ref} on FMC SDRAM bank {bank + 1} (SDCKE{bank}/SDNE{bank}): {len(wiring)} signals; 100n at each "
+                f"of the {sup} VDD/VDDQ pins + 10u")
+    d.note(blk, f"SDRAM data (D, NBL) and address/command lines length-matched to SDRAM_CLK within "
+                f"{SDRAM_TOL_MM:g} mm; keep them on layers next to GND, SDRAM close to the MCU")
+    d.interfaces.setdefault("SDRAM", {})[ref] = bank
+
+
 def recipe_generic(d: Design, ref: str, entry: dict) -> None:
     blk = d.circ.parts[ref].block
     c = d.circ
@@ -958,8 +1043,8 @@ def recipe_generic(d: Design, ref: str, entry: dict) -> None:
 
 RECIPES = {"usb_c": recipe_usb_c, "buck": recipe_buck, "ldo": recipe_ldo, "mcu": recipe_mcu,
            "can": recipe_can, "rs485": recipe_rs485, "ethernet": recipe_ethernet, "i2c_device": recipe_i2c_device,
-           "generic": recipe_generic}
-ORDER = ["usb_c", "buck", "ldo", "mcu", "can", "rs485", "ethernet", "i2c_device", "generic"]
+           "sdram": recipe_sdram, "generic": recipe_generic}
+ORDER = ["usb_c", "buck", "ldo", "mcu", "can", "rs485", "ethernet", "sdram", "i2c_device", "generic"]
 
 
 # ------------------------------------------------------------------------ interfaces

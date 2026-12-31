@@ -123,9 +123,11 @@ class TestDrc(unittest.TestCase):
     def test_rules_file_values_have_units(self):
         """KiCad 10 drops the whole .kicad_dru on one value without a unit, silently."""
         import re
-        from pcbai.pcb import DRU, bga_rules, pair_rules
+        from pcbai.pcb import DRU, FABS, bga_rules, hole_rules, pair_rules
         pairs = [{"kind": "USB", "z_target": 90, "layers": {"F.Cu": {"w": 0.29, "gap": 0.2, "model": "microstrip"}}}]
-        text = DRU + pair_rules(pairs) + bga_rules([{"ref": "U1", "footprint": "Package_BGA:TFBGA-100"}])
+        text = DRU + hole_rules(FABS["jlcpcb_4layer"]) + pair_rules(pairs) + bga_rules(
+            [{"ref": "U1", "footprint": "Package_BGA:TFBGA-100"}], 0.09, {"via": 0.25, "drill": 0.15}, 0.45, 0.2)
+        self.assertIn("plated through-hole to copper", text)
         self.assertIn("BGA fan-out under U1", text)
         self.assertEqual(re.findall(r"\((?:min|max|opt) [\d.]+\)", text), [])
         self.assertEqual(text.count("("), text.count(")"))
@@ -213,3 +215,34 @@ class TestBoardEndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestViaInPad(unittest.TestCase):
+    def test_default_only_on_jlc_six_layers(self):
+        from pcbai.pcb import via_in_pad
+        self.assertIsNone(via_in_pad({"fab": "jlcpcb_4layer"}, 4))
+        v = via_in_pad({"fab": "jlcpcb_multilayer"}, 6)
+        self.assertEqual((v["via"], v["drill"]), (0.25, 0.15))
+        self.assertIsNone(via_in_pad({"fab": "jlcpcb_multilayer", "fab_options": {"via_in_pad": False}}, 8))
+        v = via_in_pad({"fab": "other", "fab_options": {"via_in_pad": {"via_mm": 0.3, "drill_mm": 0.15}}}, 4)
+        self.assertEqual((v["via"], v["source"]), (0.3, "spec fab_options"))
+        self.assertIsNone(via_in_pad({"fab": "other"}, 8))
+
+    def test_small_vias_kept_under_the_bga(self):
+        import re
+        from pcbai.pcb import bga_rules
+        parts = [{"ref": "U1", "footprint": "Package_BGA:UFBGA-132_7x7mm_Layout12x12_P0.5mm"},
+                 {"ref": "U2", "footprint": "Package_SO:SOIC-8"}]
+        txt = bga_rules(parts, 0.09, {"via": 0.25, "drill": 0.15}, 0.45, 0.2)
+        self.assertIn("!(A.intersectsCourtyard('U1'))", txt)
+        self.assertIn("(constraint via_diameter (min 0.45mm))", txt)
+        self.assertNotIn("U2", txt)
+        for num in re.findall(r"\((?:min|max|opt) ([^)\s]+)\)", txt):
+            self.assertTrue(num.endswith("mm"), num)
+        self.assertNotIn("via-in-pad", bga_rules(parts, 0.09))
+
+    def test_plan_carries_the_bga_clearance_of_the_rules_file(self):
+        # the repair router keeps the same local clearance under a BGA as the rules file allows
+        from pcbai.pcb import BGA_CLEARANCE, bga_rules
+        parts = [{"ref": "U1", "footprint": "Package_BGA:TFBGA-100_8x8mm_Layout10x10_P0.8mm"}]
+        self.assertIn(f"(min {BGA_CLEARANCE:g}mm)", bga_rules(parts, 0.09))

@@ -37,6 +37,9 @@ PREFIX = "${KIPRJMOD}/pcbai_lib"
 KNOWN_HEIGHTS = {
     "RJ45_Hanrun_HR911105A_Horizontal": (13.30, "HanRun HR911105A datasheet rev A/6, side view C = 13.30 mm "
                                                 "(A 21.20 x B 16.00 mm body, +/-0.25)"),
+    # ST's UFBGA 176+25 (A0E7 outline), the same package on every STM32 that offers it
+    "UFBGA-201_10x10mm_Layout15x15_P0.65mm": (0.60, "ST DS10916 (STM32F745/746) Rev 5, Table 121 UFBGA 176+25: "
+                                                     "A max 0.600 mm (typ 0.530), D x E 10.00 x 10.00 mm"),
 }
 NO_LEAD_HEIGHT_MM = 1.0              # QFN/DFN/SON/LGA: 0.55..1.0 mm; take the top as a safe bound
 NO_LEAD_RE = re.compile(r"(?:^|[_-])(?:V|W|U|X|T)?(?:QFN|DFN|SON|LGA)", re.I)

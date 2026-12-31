@@ -29,10 +29,14 @@ TOOLS_DIRS = [Path(__file__).resolve().parents[1] / "tools", Path.home() / ".cac
 
 # Design rules: values used for routing, comfortably above the fab's minimums.
 FABS = {
+    # hole to copper, JLCPCB pcb-capabilities page: "Via hole to Track 0.2mm", "PTH to Track ...
+    # minimum 0.28mm" (0.35 recommended)
     "jlcpcb_4layer": {"min_track": 0.09, "min_clearance": 0.09, "min_via": 0.45, "min_drill": 0.2,
-                      "track": 0.15, "clearance": 0.15, "via_diameter": 0.6, "via_drill": 0.3},
+                      "track": 0.15, "clearance": 0.15, "via_diameter": 0.6, "via_drill": 0.3,
+                      "hole_clearance": 0.2, "pth_hole_clearance": 0.28},
     "jlcpcb_multilayer": {"min_track": 0.09, "min_clearance": 0.09, "min_via": 0.45, "min_drill": 0.2,
-                          "track": 0.15, "clearance": 0.15, "via_diameter": 0.6, "via_drill": 0.3},
+                          "track": 0.15, "clearance": 0.15, "via_diameter": 0.6, "via_drill": 0.3,
+                          "hole_clearance": 0.2, "pth_hole_clearance": 0.28},
     "jlcpcb_2layer": {"min_track": 0.127, "min_clearance": 0.127, "min_via": 0.5, "min_drill": 0.3,
                       "track": 0.25, "clearance": 0.2, "via_diameter": 0.7, "via_drill": 0.35},
     "default": {"min_track": 0.127, "min_clearance": 0.127, "min_via": 0.5, "min_drill": 0.3,
@@ -183,25 +187,45 @@ def set_routing_layers(dsn: Path, unused: list[str], drop_planes: bool = False) 
     dsn.write_text(text, encoding="utf-8")
 
 
-def route(dsn: Path, ses: Path, passes: int = 40, timeout_s: int = 300, tries: int = 3) -> str:
+ROUTING_STARTED = "Starting auto-routing"
+
+
+def route(dsn: Path, ses: Path, passes: int = 40, load_timeout_s: int = 120, timeout_s: int = 1800,
+          tries: int = 3) -> str:
     """Freerouting 1.9, headless; analytics off and Java's network blocked (a dead proxy), so
     nothing about the design leaves the machine. It stops when done or after `passes`.
-    Freerouting 1.9 now and then dies in its own window code while loading and then hangs:
-    such a run is killed after `timeout_s` and started again."""
+    Freerouting 1.9 now and then dies in its own window code while loading and then hangs: a run
+    that has not started routing after `load_timeout_s` is killed and started again. Once routing
+    has started a big board may take long (routing, then optimisation): it gets `timeout_s`."""
+    import tempfile
+    import time
     jar = freerouting_jar()
     cmd = ["java", *NO_NETWORK, "-jar", str(jar), "-de", str(dsn.resolve()), "-do", str(ses.resolve()),
            "-mp", str(passes), "-dct", "0", "-da"]
     log = ""
     for _attempt in range(tries):
         ses.unlink(missing_ok=True)
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=dsn.parent)
-            log = proc.stdout + proc.stderr
-        except subprocess.TimeoutExpired as e:
-            out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-            log = out + f"\n[pcbai] Freerouting killed after {timeout_s} s\n"
-            continue
-        if ses.exists():
+        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, text=True, cwd=dsn.parent)
+            t0, why = time.monotonic(), None
+            while proc.poll() is None:
+                time.sleep(1.0)
+                waited = time.monotonic() - t0
+                if waited > load_timeout_s:
+                    out.seek(0)
+                    if ROUTING_STARTED not in out.read():
+                        why = f"did not start routing within {load_timeout_s} s (hung while loading)"
+                if waited > timeout_s:
+                    why = f"still running after {timeout_s} s"
+                if why:
+                    proc.kill()
+                    proc.wait()
+                    break
+            out.seek(0)
+            log = out.read() + (f"\n[pcbai] Freerouting killed: {why}\n" if why else "")
+        if why and "loading" not in why:
+            break                            # a slow board, not a hang: another try would be as slow
+        if not why and ses.exists():
             return log
     raise PcbError(f"Freerouting produced no session file after {tries} tries:\n{log[-3000:]}")
 
@@ -408,17 +432,60 @@ def pair_on_layer(z: float, geo: tuple, gap0: float, wmin: float) -> dict | None
 BGA_CLEARANCE = 0.1      # mm between items inside a BGA's courtyard (dog-bone vias between 0.8 mm balls)
 
 
-def bga_rules(parts: list[dict], fab_min: float = 0.09) -> str:
+# Vias inside BGA pads (epoxy filled and copper capped, so solder does not wick down the hole).
+# JLCPCB (pcb-capabilities page): "This process is the default for 6-layer and above multilayer
+# boards", min. via 0.15 mm hole / 0.25 mm diameter. Other fabs: `fab_options: {via_in_pad: true}`
+# (or {via_mm: .., drill_mm: ..}) once the board house confirms it.
+VIP_JLC = {"via": 0.25, "drill": 0.15, "source": "JLCPCB: epoxy filled & capped, default on 6+ layers"}
+
+
+def via_in_pad(spec: dict, layers: int) -> dict | None:
+    """The via-in-pad option of a board, or None: the spec's fab_options, else JLCPCB on 6+ layers."""
+    opt = (spec.get("fab_options") or {}).get("via_in_pad")
+    fab = str(spec.get("fab") or "jlcpcb_multilayer")
+    if opt is False:
+        return None
+    if isinstance(opt, dict):
+        return {"via": float(opt.get("via_mm", VIP_JLC["via"])), "drill": float(opt.get("drill_mm", VIP_JLC["drill"])),
+                "source": "spec fab_options"}
+    if opt is True:
+        return dict(VIP_JLC) if fab.startswith("jlcpcb") else {"via": VIP_JLC["via"], "drill": VIP_JLC["drill"],
+                                                               "source": "spec fab_options"}
+    if fab.startswith("jlcpcb") and layers >= 6:
+        return dict(VIP_JLC)
+    return None
+
+
+def bga_rules(parts: list[dict], fab_min: float = 0.09, vip: dict | None = None,
+              min_via: float = 0.45, min_drill: float = 0.2) -> str:
     """A local clearance under each BGA: a via in the middle of four 0.8 mm-pitch balls is 0.14 mm
-    from them, under the board-wide clearance but above the fab's minimum."""
+    from them, under the board-wide clearance but above the fab's minimum. With vias in pads, the
+    small via-in-pad size is allowed only under a BGA."""
     clr = max(BGA_CLEARANCE, fab_min)
     out = []
-    for q in parts:
-        if "BGA" in (q.get("footprint") or "").upper():
-            out.append(f'(rule "BGA fan-out under {q["ref"]}"\n'
-                       f'  (condition "A.intersectsCourtyard(\'{q["ref"]}\') && B.intersectsCourtyard(\'{q["ref"]}\')")\n'
-                       f'  (constraint clearance (min {clr:g}mm)))\n')
+    bgas = [q["ref"] for q in parts if "BGA" in (q.get("footprint") or "").upper()]
+    for ref in bgas:
+        out.append(f'(rule "BGA fan-out under {ref}"\n'
+                   f'  (condition "A.intersectsCourtyard(\'{ref}\') && B.intersectsCourtyard(\'{ref}\')")\n'
+                   f'  (constraint clearance (min {clr:g}mm)))\n')
+    if vip and bgas:
+        under = " || ".join(f"A.intersectsCourtyard('{r}')" for r in bgas)
+        out.append(f'(rule "via-in-pad size only under a BGA"\n'
+                   f'  (condition "A.Type == \'Via\' && !({under})")\n'
+                   f'  (constraint via_diameter (min {min_via:g}mm))\n'
+                   f'  (constraint hole_size (min {min_drill:g}mm)))\n')
     return "".join(out)
+
+
+def hole_rules(rules: dict) -> str:
+    """Through-hole pins keep the fab's larger hole-to-copper distance (the board setting is the
+    via value)."""
+    v = rules.get("pth_hole_clearance")
+    if not v:
+        return ""
+    return (f'(rule "plated through-hole to copper"\n'
+            f'  (condition "A.Pad_Type == \'Through-hole\'")\n'
+            f'  (constraint hole_clearance (min {v:g}mm)))\n')
 
 
 def pair_rules(diff_pairs: list[dict]) -> str:
@@ -564,8 +631,13 @@ def make_plan(d: Design, out_dir: Path, name: str, libraries: dict[str, Path] | 
     sensitive = [r for r, p in circ.parts.items() if p.block.startswith("i2c_device_") and
                  re.search(r"temp|humid|sensor", circ.blocks.get(p.block, ""), re.I)]
     rules = dict(fab)
+    vip = via_in_pad(spec, layers)
+    if vip:
+        rules["via_in_pad"] = vip
     rules.update({"classes": classes, "zone_clearance": 0.25, "zone_min_width": 0.2, "silk_text": 0.8,
-                  "silk_line": 0.12})
+                  "silk_line": 0.12,
+                  # the "BGA fan-out" rule's local clearance (the repair router keeps it too)
+                  "bga_clearance": max(BGA_CLEARANCE, float(fab.get("min_clearance", 0.09)))})
     return {
         "name": name,
         "pcb": str((out_dir / f"{name}.kicad_pcb").resolve()),
@@ -845,6 +917,11 @@ def _build_once(d: Design, out_dir: Path, name: str, sch: Path | None, libraries
     for ref, b in rep.routing["bga"].items():
         if b["failed"]:
             rep.warnings.append(f"BGA {ref}: no room for a dog-bone via at balls {', '.join(b['failed'])}")
+        if b.get("via_in_pad"):
+            vip = plan["rules"]["via_in_pad"]
+            rep.routing.setdefault("fab_notes", []).append(
+                f"{ref}: {b['via_in_pad']} vias in ball pads ({vip['via']:g}/{vip['drill']:g} mm): order them "
+                f"epoxy filled and copper capped ({vip['source']})")
     if placed.get("fanout_failed"):
         rep.warnings.append("no room for a plane via at " + ", ".join(placed["fanout_failed"]) +
                             "; routed to the nearest pad of the same net instead")
@@ -886,7 +963,7 @@ def _build_once(d: Design, out_dir: Path, name: str, sch: Path | None, libraries
     strip_plane_nets(Path(plan["dsn"]), set(plan["planes"].values()), keep)
     # every GND pad also has its own via to the plane, so the outer pours are a second path:
     # one thermal spoke there is enough when tracks block the others
-    (out_dir / f"{name}.kicad_dru").write_text(DRU + pair_rules(plan.get("diff_pairs", [])) + bga_rules(plan["parts"], plan["rules"].get("min_clearance", 0.09)), encoding="utf-8")
+    (out_dir / f"{name}.kicad_dru").write_text(DRU + hole_rules(plan["rules"]) + pair_rules(plan.get("diff_pairs", [])) + bga_rules(plan["parts"], plan["rules"].get("min_clearance", 0.09), plan["rules"].get("via_in_pad"), plan["rules"]["min_via"], plan["rules"]["min_drill"]), encoding="utf-8")
     pro = out_dir / f"{name}.kicad_pro"
     if not pro.exists():
         pro.write_text(json.dumps({"meta": {"filename": pro.name, "version": 1}}, indent=2) + "\n", encoding="utf-8")
@@ -904,7 +981,7 @@ def _build_once(d: Design, out_dir: Path, name: str, sch: Path | None, libraries
             shutil.copyfile(placed_pcb, rep.pcb)
         log = route(dsn, Path(plan["ses"]), passes=passes)
         (out_dir / f"{name}_freerouting.log").write_text(log, encoding="utf-8")
-        rep.routing = {k: rep.routing[k] for k in ("fanout_vias", "diff_pairs", "thermal_vias", "thermal_pads", "bga")
+        rep.routing = {k: rep.routing[k] for k in ("fanout_vias", "diff_pairs", "thermal_vias", "thermal_pads", "bga", "fab_notes")
                        if k in rep.routing}
         rep.routing.update(run_kicad_side("import", plan_file, out_dir, extra))
         rep.routing["routing_layers"] = [l for l in copper_layers(plan["board"]["layers"])

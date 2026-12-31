@@ -978,6 +978,65 @@ class PairRouter:
         self.track(net_b, in_join, bw, signal=False)
         return {"P": ex["p"], "N": ex["n"], "dir": inward, "w": bw, "ref": ref}
 
+    def bga_escape(self, ref, pp, nn, w):
+        """Both balls of the pair out of a ball grid on top, towards the nearest package edge:
+        a ball on the outer row straight out, a ball one row in diagonally into the channel
+        between two outer balls, then out; both necked down to BGA_NECK_MM under the package
+        (the local BGA clearance applies there). Returns the terminal at the package edge."""
+        info = self.c.bga[ref]
+        p_, box, balls = info["pitch"], info["box"], info["balls"]
+        (ppd, _f1, _b1), (npd, _f2, _b2) = pp, nn
+        a, b = self.pos(ppd), self.pos(npd)
+        mid = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+        nw = max(self.c.rules["min_track"], BGA_NECK_MM)
+        margin = 0.1
+        # direction -> (ball extent, courtyard edge) measured along it
+        dirs = {(1, 0): (balls[2], box[2]), (-1, 0): (-balls[0], -box[0]),
+                (0, 1): (balls[3], box[3]), (0, -1): (-balls[1], -box[1])}
+        g = self.pair["gap"]
+        for d in sorted(dirs, key=lambda d: dirs[d][1] - (mid[0] * d[0] + mid[1] * d[1])):
+            ext, edge_ = dirs[d]
+            lat_ax = (-d[1], d[0])
+            out = edge_ + margin
+
+            def pt(al, la):
+                return (d[0] * al + lat_ax[0] * la, d[1] * al + lat_ax[1] * la)
+
+            def cands(c):
+                al, la = c[0] * d[0] + c[1] * d[1], c[0] * lat_ax[0] + c[1] * lat_ax[1]
+                k = round((ext - al) / p_)
+                res = [[c, pt(out, la)]]
+                if k == 1:
+                    res += [[c, pt(al + p_ / 2, la + t * p_ / 2), pt(out, la + t * p_ / 2)] for t in (1, -1)]
+                elif k > 1:
+                    return []
+                return res
+            ca, cb = cands(a), cands(b)
+            if not ca or not cb:
+                continue
+            combos = []
+            for pa in ca:
+                for pb in cb:
+                    la = pa[-1][0] * lat_ax[0] + pa[-1][1] * lat_ax[1]
+                    lb = pb[-1][0] * lat_ax[0] + pb[-1][1] * lat_ax[1]
+                    s_ = abs(la - lb)
+                    tw = min(w, s_ - self.c.clr - 0.01)
+                    if tw < self.c.rules["min_track"]:
+                        continue
+                    combos.append((abs(s_ - (g + w)) + 0.1 * (_length(pa) + _length(pb)), pa, pb, tw))
+            for _sc, pa, pb, tw in sorted(combos, key=lambda c: c[0]):
+                mark = len(self.added)
+                if not self.c.path_clear(self.pair["p"], pa, [nw] * (len(pa) - 1)):
+                    continue
+                self.track(self.pair["p"], pa, nw)
+                if self.c.path_clear(self.pair["n"], pb, [nw] * (len(pb) - 1)):
+                    self.track(self.pair["n"], pb, nw)
+                    return {"P": pa[-1], "N": pb[-1], "dir": d, "w": tw, "ref": ref, "pads": (ppd, npd),
+                            "fp": ppd.GetParentFootprint(), "bga": True}
+                while len(self.added) > mark:
+                    self.remove(self.added.pop())
+        return None
+
     def connect(self, T1, T2) -> str | None:
         """Route between two terminals; returns an error or None."""
         w, g = self.pair["w"], self.pair["gap"]
@@ -1328,6 +1387,10 @@ class PairRouter:
                     prev = self.breakout(ref, v["p"], v["n"], w, hint)
                     if prev is None:
                         return fail(f"no breakout at {ref}")
+                elif len(v["p"]) == 1 and len(v["n"]) == 1 and ref in getattr(self.c, "bga", {}):
+                    prev = self.bga_escape(ref, v["p"][0], v["n"][0], w)
+                    if prev is None:
+                        return fail(f"{ref}: no escape for the pair out of the ball grid on top")
                 elif len(v["p"]) == 1 and len(v["n"]) == 1:
                     prev = terminal(ref, v["p"][0], v["n"][0])
                 else:
@@ -1353,9 +1416,14 @@ class PairRouter:
                 prev = t_out
             elif len(v["p"]) >= 1 and len(v["n"]) >= 1:
                 near = lambda lst: min(lst, key=lambda q: math.hypot(self.pos(q[0])[0] - here[0], self.pos(q[0])[1] - here[1]))
-                t_in = terminal(ref, near(v["p"]), near(v["n"]))
-                if not self.escape_vias(v["fp"], t_in["pads"][0], t_in["pads"][1], t_in["dir"]):
-                    return fail(f"{ref}: no room for the vias of the pins between the lines")
+                if ref in getattr(self.c, "bga", {}):
+                    t_in = self.bga_escape(ref, near(v["p"]), near(v["n"]), w)
+                    if t_in is None:
+                        return fail(f"{ref}: no escape for the pair out of the ball grid on top")
+                else:
+                    t_in = terminal(ref, near(v["p"]), near(v["n"]))
+                    if not self.escape_vias(v["fp"], t_in["pads"][0], t_in["pads"][1], t_in["dir"]):
+                        return fail(f"{ref}: no room for the vias of the pins between the lines")
                 err = self.connect(prev, t_in)
                 if err:
                     return fail(err)

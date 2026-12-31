@@ -47,6 +47,7 @@ ESCAPE_BAND_MM = 1.0     # mm past a fine-pitch signal pin's tip kept free of ot
 ESCAPE_PLACE_MM = 1.6    # mm past it kept free of other nets' parts: beyond the first ring of parts
 BGA_MAX_PITCH = 1.0      # mm: a grid of round SMD balls at this pitch or less is a BGA
 BGA_CLEARANCE = 0.1      # mm inside a BGA's courtyard (a local DRC rule; JLCPCB's minimum is 0.09)
+VIP_PITCH = 0.8          # mm: below this a dog-bone via does not fit between balls; via in pad instead
 SILK_SHIFTS = (0.0, -0.6, 0.6, -1.2, 1.2)   # mm a reference may slide along its part's side
 ALIGN_SLACK_MM = 0.05    # mm a decoupling capacitor may come into a neighbour pin's escape band
 LANE_MM = 2.5         # how far in front of an IC's pair pins other parts stay clear
@@ -840,8 +841,12 @@ def setup_board(board, plan: dict) -> None:
     ds.m_CopperEdgeClearance = MM(float(b.get("edge_clearance", 0.5)))
     ds.m_TrackMinWidth = MM(rules["min_track"])
     ds.m_MinClearance = MM(rules["min_clearance"])
-    ds.m_ViasMinSize = MM(rules["min_via"])
-    ds.m_MinThroughDrill = MM(rules["min_drill"])
+    vip = rules.get("via_in_pad")
+    # with vias in BGA pads the board minimum is their size; a .kicad_dru rule keeps it under BGAs
+    ds.m_ViasMinSize = MM(min(rules["min_via"], vip["via"]) if vip else rules["min_via"])
+    ds.m_MinThroughDrill = MM(min(rules["min_drill"], vip["drill"]) if vip else rules["min_drill"])
+    if vip and hasattr(ds, "m_ViasMinAnnularWidth"):
+        ds.m_ViasMinAnnularWidth = min(ds.m_ViasMinAnnularWidth, MM((vip["via"] - vip["drill"]) / 2))
     ds.m_HoleClearance = MM(rules.get("hole_clearance", 0.25))
     ns = ds.m_NetSettings
     dflt = ns.GetDefaultNetclass()
@@ -1145,6 +1150,80 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
     # through it, signal balls the bottom layer (the outer ring's signals escape on top instead)
     bga_done: set[str] = set()
     bga_report: dict[str, dict] = {}
+    bga_info: dict[str, dict] = {}       # ref -> pitch, courtyard, ball-centre extent (for the pair router)
+    pair_nets = {n for dp in plan.get("diff_pairs", []) or [] for n in (dp.get("p"), dp.get("n")) if n}
+    bga_deferred: list = []              # pair balls one row in: the pair router escapes them on top
+
+    def add_via(net, vx, vy, vd_, vdr_):
+        v = pcbnew.PCB_VIA(board)
+        v.SetPosition(pcbnew.VECTOR2I(MM(vx), MM(vy)))
+        v.SetWidth(MM(vd_))
+        v.SetDrill(MM(vdr_))
+        v.SetNet(nets[net])
+        v.SetLocked(True)
+        board.Add(v)
+        vias.append((vx, vy, vd_ / 2, net))
+
+    def via_in_ball(pad, g):
+        """A filled, capped via in the ball's own pad (fine pitch: no room between the balls)."""
+        vip = g["vip"]
+        net = pad.GetNetname()
+        px, py = mm(pad.GetPosition().x), mm(pad.GetPosition().y)
+        r_, lclr_ = vip["via"] / 2, g["lclr"]
+        if any(o is not pad and o.GetNetname() != net and _pad_point_dist(o, ob, px, py) < r_ + lclr_
+               for o, ofp, ob in pads):
+            return False
+        if any(math.hypot(px - ax, py - ay) < r_ + ar + lclr_ for ax, ay, ar, _n in vias):
+            return False
+        if any(n_ != net and _seg_point_dist(a_, b_, c_, d_, px, py) < r_ + hw + lclr_
+               for a_, b_, c_, d_, hw, n_ in segs_n):
+            return False
+        add_via(net, px, py, vip["via"], vip["drill"])
+        made.append({"net": net, "a": [px, py], "b": [px, py], "w": 0, "via": [vip["via"], vip["drill"]],
+                     "pad": f"{g['ref']}-{pad.GetNumber()}", "bga": True, "via_in_pad": True, "alone": True})
+        bga_done.add(f"{g['ref']}-{pad.GetNumber()}")
+        g["rep"]["via_in_pad"] = g["rep"].get("via_in_pad", 0) + 1
+        return True
+
+    def dogbone(pad, g):
+        """A dog-bone for one ball: a short diagonal track to a via in its four-ball square; at a
+        pitch too fine for that (or no room), a via in the pad when the fab offers it."""
+        if g["vip"] and g["pitch"] < VIP_PITCH - 1e-6 and via_in_ball(pad, g):
+            return True
+        net = pad.GetNetname()
+        px, py = mm(pad.GetPosition().x), mm(pad.GetPosition().y)
+        pitch_, bcx_, bcy_, vd_, vdr_, lclr_, twb_ = (g[k] for k in ("pitch", "cx", "cy", "vd", "vdr", "lclr", "tw"))
+        r_ = vd_ / 2
+        sx = 1.0 if px >= bcx_ else -1.0
+        sy = 1.0 if py >= bcy_ else -1.0
+        for dx, dy in ((sx, sy), (sx, -sy), (-sx, sy), (-sx, -sy)):
+            vx, vy = px + dx * pitch_ / 2, py + dy * pitch_ / 2
+            if not (x0 + edge + r_ <= vx <= x0 + w - edge - r_ and y0 + edge + r_ <= vy <= y0 + h - edge - r_):
+                continue
+            if any(o.GetNetname() != net and _pad_point_dist(o, ob, vx, vy) < r_ + lclr_ for o, ofp, ob in pads
+                   if o is not pad):
+                continue
+            if any(o is not pad and o.GetNetname() != net and _pad_seg_dist(o, ob, px, py, vx, vy) < twb_ / 2 + lclr_
+                   for o, ofp, ob in pads):
+                continue
+            if any(math.hypot(vx - ax, vy - ay) < r_ + ar + lclr_ for ax, ay, ar, _n in vias):
+                continue
+            if any(n_ != net and _seg_point_dist(a_, b_, c_, d_, vx, vy) < r_ + hw + lclr_
+                   for a_, b_, c_, d_, hw, n_ in segs_n):
+                continue
+            add_track(net, px, py, vx, vy, twb_)
+            add_via(net, vx, vy, vd_, vdr_)
+            joins.pop()                          # recorded once, with its via, in `made`
+            made.append({"net": net, "a": [px, py], "b": [vx, vy], "w": twb_, "via": [vd_, vdr_],
+                         "pad": f"{g['ref']}-{pad.GetNumber()}", "bga": True})
+            bga_done.add(f"{g['ref']}-{pad.GetNumber()}")
+            g["rep"]["dogbones"] += 1
+            return True
+        if g["vip"] and via_in_ball(pad, g):
+            return True
+        g["rep"]["failed"].append(pad.GetNumber())
+        return False
+
     for fp in board.GetFootprints():
         grid = bga_grid(fp)
         if grid is None:
@@ -1152,17 +1231,21 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
         pitch, idx, cols, rows = grid
         ref = fp.GetReference()
         cy_ = fp.GetCourtyard(pcbnew.F_CrtYd)
-        if cy_.OutlineCount():
-            bb_ = cy_.BBox()
-            bga_boxes.append((mm(bb_.GetLeft()), mm(bb_.GetTop()), mm(bb_.GetRight()), mm(bb_.GetBottom())))
         bx = [mm(q.GetPosition().x) for q, _ij in idx]
         by = [mm(q.GetPosition().y) for q, _ij in idx]
+        if cy_.OutlineCount():
+            bb_ = cy_.BBox()
+            box_ = (mm(bb_.GetLeft()), mm(bb_.GetTop()), mm(bb_.GetRight()), mm(bb_.GetBottom()))
+            bga_boxes.append(box_)
+        else:
+            box_ = (min(bx) - pitch, min(by) - pitch, max(bx) + pitch, max(by) + pitch)
         bcx, bcy = (min(bx) + max(bx)) / 2, (min(by) + max(by)) / 2
-        vd, vdr = max(rules["min_via"], 0.45), max(rules["min_drill"], 0.2)
-        r = vd / 2
-        lclr = max(BGA_CLEARANCE, rules.get("min_clearance", 0.09)) + 0.005
-        twb = max(rules["min_track"], min(rules["track"], 0.15))
         rep_ = {"pitch": pitch, "balls": len(idx), "dogbones": 0, "outer_signals": 0, "failed": []}
+        g_ = {"ref": ref, "pitch": pitch, "cx": bcx, "cy": bcy, "vd": max(rules["min_via"], 0.45),
+              "vdr": max(rules["min_drill"], 0.2), "lclr": max(BGA_CLEARANCE, rules.get("min_clearance", 0.09)) + 0.005,
+              "tw": max(rules["min_track"], min(rules["track"], 0.15)), "rep": rep_, "vip": rules.get("via_in_pad")}
+        bga_info[ref] = {"pitch": pitch, "box": box_, "balls": (min(bx), min(by), max(bx), max(by)),
+                         "lclr": g_["lclr"]}
         for pad, (i, j) in sorted(idx, key=lambda t: min(t[1][0], t[1][1], cols - 1 - t[1][0], rows - 1 - t[1][1])):
             net = pad.GetNetname()
             if not net or net.startswith("unconnected-"):
@@ -1171,43 +1254,10 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             if net not in plane_or_gnd and ring == 0:
                 rep_["outer_signals"] += 1
                 continue
-            px, py = mm(pad.GetPosition().x), mm(pad.GetPosition().y)
-            sx = 1.0 if px >= bcx else -1.0
-            sy = 1.0 if py >= bcy else -1.0
-            placed_ = False
-            for dx, dy in ((sx, sy), (sx, -sy), (-sx, sy), (-sx, -sy)):
-                vx, vy = px + dx * pitch / 2, py + dy * pitch / 2
-                if not (x0 + edge + r <= vx <= x0 + w - edge - r and y0 + edge + r <= vy <= y0 + h - edge - r):
-                    continue
-                if any(o.GetNetname() != net and _pad_point_dist(o, ob, vx, vy) < r + lclr for o, ofp, ob in pads
-                       if o is not pad):
-                    continue
-                if any(o is not pad and o.GetNetname() != net and _pad_seg_dist(o, ob, px, py, vx, vy) < twb / 2 + lclr
-                       for o, ofp, ob in pads):
-                    continue
-                if any(math.hypot(vx - ax, vy - ay) < r + ar + lclr for ax, ay, ar, _n in vias):
-                    continue
-                if any(n_ != net and _seg_point_dist(a_, b_, c_, d_, vx, vy) < r + hw + lclr
-                       for a_, b_, c_, d_, hw, n_ in segs_n):
-                    continue
-                add_track(net, px, py, vx, vy, twb)
-                v = pcbnew.PCB_VIA(board)
-                v.SetPosition(pcbnew.VECTOR2I(MM(vx), MM(vy)))
-                v.SetWidth(MM(vd))
-                v.SetDrill(MM(vdr))
-                v.SetNet(nets[net])
-                v.SetLocked(True)
-                board.Add(v)
-                vias.append((vx, vy, r, net))
-                joins.pop()                          # recorded once, with its via, in `made`
-                made.append({"net": net, "a": [px, py], "b": [vx, vy], "w": twb, "via": [vd, vdr],
-                             "pad": f"{ref}-{pad.GetNumber()}", "bga": True})
-                bga_done.add(f"{ref}-{pad.GetNumber()}")
-                rep_["dogbones"] += 1
-                placed_ = True
-                break
-            if not placed_:
-                rep_["failed"].append(pad.GetNumber())
+            if net in pair_nets and ring == 1:
+                bga_deferred.append((pad, g_))
+                continue
+            dogbone(pad, g_)
         bga_report[ref] = rep_
 
     # differential pairs next, before any via can land in their way
@@ -1221,8 +1271,15 @@ def fanout(board, plan: dict, nets: dict, plane_nets: set[str]) -> dict:
             made=made, joins=joins, add_track=add_track, path_clear=path_clear, in_rule_area=in_rule_area,
             pre_done=pre_done, keep=_KEEP, x0=x0, y0=y0, w=w, h=h, edge=edge, bx0=x0 + edge, by0=y0 + edge,
             bx1=x0 + w - edge, by1=y0 + h - edge, track_areas=[_bbox_mm(z.Outline()) for z in areas["t"]],
-            courtyards=courtyards, bsegs=[], below=below, bga_boxes=bga_boxes)
+            courtyards=courtyards, bsegs=[], below=below, bga_boxes=bga_boxes, bga=bga_info)
         pair_report = diffpair.route_pairs(ctx, plan["diff_pairs"])
+    # pair balls the pair router could not escape: their dog-bones after all (the autorouter's way in)
+    routed_pairs = {n for pr in pair_report if pr.get("ok") for n in (pr["p"], pr["n"])}
+    for pad, g_ in bga_deferred:
+        if pad.GetNetname() in routed_pairs:
+            g_["rep"]["pair_escapes"] = g_["rep"].get("pair_escapes", 0) + 1
+        elif dogbone(pad, g_):
+            pre_done.add(f"{g_['ref']}-{pad.GetNumber()}")
 
     # thermal: a part's thermal pad (exposed pad, power tab) connects solidly to the planes and,
     # when the footprint has no vias of its own, gets a grid of thermal vias; the pads of the
@@ -1773,11 +1830,39 @@ def split_t_junctions(board) -> int:
     return split
 
 
-def remove_dangling(board, stubs: bool = False) -> int:
+def _joins(o, e, w: int) -> bool:
+    """Whether the end e of a track of width w is joined to track o the way KiCad's DRC counts it:
+    two ends no farther apart than half the narrower width, or e on o's body (a T, which
+    split_t_junctions turns into an end point). An end that only lies inside o's wide round end
+    cap is a dangling end to the DRC (track_dangling: a 0.15 mm stub ending 0.17 mm from a
+    0.35 mm track's end), while a router end 0.06 mm short of a 0.15 mm stub's end is joined."""
+    a, b = o.GetStart(), o.GetEnd()
+    near = max(2000, min(w, o.GetWidth()) / 2 + 1000)
+    if (a - e).EuclideanNorm() <= near or (b - e).EuclideanNorm() <= near:
+        return True
+    dx, dy = b.x - a.x, b.y - a.y
+    L2 = float(dx * dx + dy * dy)
+    u = ((e.x - a.x) * dx + (e.y - a.y) * dy) / L2
+    if u <= 0.001 or u >= 0.999:          # beside an end: the cap (split_t_junctions leaves it too)
+        return False
+    px, py = a.x + u * dx, a.y + u * dy
+    return math.hypot(e.x - px, e.y - py) <= o.GetWidth() / 2 + 1000
+
+
+def remove_dangling(board, stubs: bool = False, whole_only: bool = False) -> int:
     """Delete unlocked tracks with an end that touches nothing (router leftovers), repeatedly,
     since removing one can leave its neighbour dangling. stubs: also short locked fan-out stubs
-    whose far end nothing joined (only once the repair is done: it may still start there)."""
+    whose far end nothing joined (only once the repair is done: it may still start there).
+    whole_only (with stubs): only those of nets already joined in one piece, which the repair
+    will not start from; before the repair, so dead stubs do not wall in the open connections."""
     removed = 0
+    whole: dict[str, bool] = {}
+
+    def is_whole(net: str) -> bool:
+        if net not in whole:
+            import repair
+            whole[net] = len(repair.islands(board, net)) <= 1
+        return whole[net]
     for _round in range(20):
         board.BuildConnectivity()
         pads = [p for fp in board.GetFootprints() for p in fp.Pads()]
@@ -1813,6 +1898,8 @@ def remove_dangling(board, stubs: bool = False) -> int:
                 # Long locked tracks (pair lines) are never taken
                 if not stubs or t.GetLength() > pcbnew.FromMM(2.0):
                     continue
+                if whole_only and not is_whole(t.GetNetname()):
+                    continue
             for e in (t.GetStart(), t.GetEnd()):
                 net, layer = t.GetNetCode(), t.GetLayer()
                 if any(p.GetNetCode() == net and p.IsOnLayer(layer) and p.HitTest(e) for p in pads):
@@ -1820,7 +1907,7 @@ def remove_dangling(board, stubs: bool = False) -> int:
                 if any(v.GetNetCode() == net and v.HitTest(e) for v in vias):
                     continue
                 if any(o is not t and o.GetNetCode() == net and o.GetLayer() == layer and o.GetStart() != o.GetEnd()
-                       and o.HitTest(e, 1000) for o in tracks):
+                       and (_joins(o, e, t.GetWidth()) if t.IsLocked() else o.HitTest(e, 1000)) for o in tracks):
                     continue
                 if any(z.GetNetCode() == net and z.IsOnLayer(layer) and z.HitTestFilledArea(layer, e) for z in zones):
                     continue
@@ -2164,6 +2251,7 @@ def do_import(plan: dict) -> None:
     dangling = remove_dangling(board)
     t_split = split_t_junctions(board)
     widened = widen_power_tracks(board, plan)
+    dangling += remove_dangling(board, stubs=True, whole_only=True)   # dead stubs out of the repair's way
     import repair
     board.BuildConnectivity()
     netmap = {n: board.FindNet(n) for n in {t.GetNetname() for t in board.GetTracks()}

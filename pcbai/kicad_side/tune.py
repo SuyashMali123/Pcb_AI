@@ -1,8 +1,10 @@
 """Length matching of single-ended net groups after routing (parallel buses: RMII, QSPI,
 SDRAM/DDR data lanes, camera buses, or any group named in the spec).
 
-Each group's nets are measured (routed track length); every net more than the group's
-tolerance shorter than the longest gets serpentine bumps (45-degree trapezoids) on its
+Each group's nets are measured (routed track length). A net far longer than the group's
+median (an autorouter detour) is routed again on the shortest free path first, in every group
+before any is tuned (a net, such as an SDRAM clock, can be in two groups). Then every net
+more than the group's tolerance shorter than the longest gets serpentine bumps (45-degree trapezoids) on its
 longest straight segments until it is within tolerance. A bump only goes where it keeps the
 board clearance plus a margin to every other net's copper on that layer, stays inside the
 board edge clearance and out of keepouts, and keeps 3x its width between its own turns (so
@@ -137,6 +139,46 @@ def _serpentine(cu: Copper, t, need: float):
     return best
 
 
+def shorten_outliers(board, plan: dict, keep: list, nets: list[str], tol: float) -> list[dict]:
+    """Nets of a group much longer than the rest (an autorouter detour; bumps cannot shorten a
+    net): ripped up (the unlocked copper only: fan-out, dog-bones and pair routes stay) and routed
+    again on the shortest free path by the repair router. Kept only if the net is whole and
+    shorter, else put back as it was."""
+    import repair
+    lens = {n: L for n, L in net_lengths(board, set(nets)).items() if L > 0}
+    if len(lens) < 3:
+        return []
+    med = sorted(lens.values())[len(lens) // 2]
+    layers = [pcbnew.F_Cu] + [board.GetLayerID(n) for n in plan.get("inner_signal_layers", [])] + [pcbnew.B_Cu]
+    out = []
+    for net, L in sorted(lens.items(), key=lambda kv: -kv[1]):
+        if L <= med + tol:
+            break
+        old = [t for t in board.GetTracks() if t.GetNetname() == net and not t.IsLocked()]
+        if not old:
+            continue
+        netmap = {net: old[0].GetNet()}
+        for t in old:
+            keep.append(t)
+            board.Remove(t)
+        new: list = []
+        try:
+            ok, _rep, _gap = repair._connect(board, plan, net, netmap, keep, layers, new)
+        except Exception:
+            ok = False
+        L2 = net_lengths(board, {net}).get(net, 0.0)
+        if ok and 0 < L2 < L - 0.5:
+            out.append({"net": bare(net), "before": round(L, 2), "after": round(L2, 2)})
+            continue
+        out.append({"net": bare(net), "before": round(L, 2), "kept": True,
+                    "why": f"the repair router found {L2:.2f} mm" if ok else "the repair router found no free path"})
+        for t in new:
+            board.Remove(t)
+        for t in old:
+            board.Add(t)
+    return out
+
+
 def match_groups(board, plan: dict, keep: list) -> list[dict]:
     groups = plan.get("length_groups") or []
     if not groups:
@@ -148,22 +190,29 @@ def match_groups(board, plan: dict, keep: list) -> list[dict]:
         for p in fp.Pads():
             if p.GetNetname():
                 by_bare.setdefault(bare(p.GetNetname()), p.GetNetname())
-    cu = Copper(board, plan)
-    report = []
+    # 1. every group's detours first: a net can be in two groups (the SDRAM clock is in the data
+    # and the address/command groups), so no group is tuned to lengths another pass will change
+    report, work = [], []
     for g in groups:
         nets = [by_bare[bare(n)] for n in g["nets"] if bare(n) in by_bare]
         tol = float(g.get("tolerance_mm", 5.0))
         rep = {"name": g["name"], "tolerance_mm": tol, "nets": [bare(n) for n in nets],
                "missing": [n for n in g["nets"] if bare(n) not in by_bare]}
-        before = net_lengths(board, set(nets))
-        routed = {n: L for n, L in before.items() if L > 0}
-        rep["before"] = {bare(n): round(L, 2) for n, L in before.items()}
+        rep["before"] = {bare(n): round(L, 2) for n, L in net_lengths(board, set(nets)).items()}
+        tried = shorten_outliers(board, plan, keep, nets, tol)
+        rep["shortened"] = [r for r in tried if not r.get("kept")]
+        rep["not_shortened"] = [r for r in tried if r.get("kept")]
+        report.append(rep)
+        work.append((rep, nets, tol))
+    # 2. serpentine on the short nets of each group
+    cu = Copper(board, plan)
+    for rep, nets, tol in work:
+        routed = {n: L for n, L in net_lengths(board, set(nets)).items() if L > 0}
+        rep["spread_before_mm"] = round(max(routed.values()) - min(routed.values()), 2) if routed else 0.0
+        rep["bumps"] = 0
         if len(routed) < 2:
-            rep.update(after=rep["before"], spread_mm=0.0, ok=True, bumps=0)
-            report.append(rep)
             continue
         target = max(routed.values())
-        bumps = 0
         for net, L in sorted(routed.items(), key=lambda kv: kv[1]):
             need = target - L - 0.25 * tol            # land inside the window, not on its edge
             if target - L <= tol:
@@ -194,12 +243,12 @@ def match_groups(board, plan: dict, keep: list) -> list[dict]:
                     keep.append(nt)
                     cu.add_seg(layer, q0[0], q0[1], q1[0], q1[1], mm(w) / 2, net, nt)
                 need -= take
-                bumps += 1
+                rep["bumps"] += 1
+    # 3. the final lengths of every group (after all of the passes above)
+    for rep, nets, tol in work:
         after = net_lengths(board, set(nets))
         lens = [L for L in after.values() if L > 0]
-        spread = max(lens) - min(lens)
+        spread = max(lens) - min(lens) if len(lens) > 1 else 0.0
         rep.update(after={bare(n): round(L, 2) for n, L in after.items()}, spread_mm=round(spread, 2),
-                   spread_before_mm=round(max(routed.values()) - min(routed.values()), 2),
-                   ok=spread <= tol + 1e-6, bumps=bumps)
-        report.append(rep)
+                   ok=spread <= tol + 1e-6)
     return report

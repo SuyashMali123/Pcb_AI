@@ -286,5 +286,58 @@ class TestBgaGrid(unittest.TestCase):
         self.assertIsNone(b.bga_grid(fp))
 
 
+class _V:
+    """A stand-in for pcbnew.VECTOR2I (nanometres)."""
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+
+    def __sub__(self, o):
+        return _V(self.x - o.x, self.y - o.y)
+
+    def EuclideanNorm(self):
+        return (self.x ** 2 + self.y ** 2) ** 0.5
+
+
+class TestTrackJoins(unittest.TestCase):
+    """A track end joins another track as KiCad's DRC counts it: on its end point or its body,
+    not merely inside its round end cap (track_dangling)."""
+
+    def test_end_cap_is_not_a_joint(self):
+        b = _import("board")
+        mm = 1_000_000
+        # a 0.35 mm track from (0, 0) to (2, 0) mm
+        o = types.SimpleNamespace(GetStart=lambda: _V(0, 0), GetEnd=lambda: _V(2 * mm, 0),
+                                  GetWidth=lambda: int(0.35 * mm))
+        w = int(0.15 * mm)                                               # the stub's own width
+        self.assertTrue(b._joins(o, _V(2 * mm, 0), w))                   # its end point
+        self.assertTrue(b._joins(o, _V(1 * mm, int(0.1 * mm)), w))       # on its body: a T
+        self.assertFalse(b._joins(o, _V(0, int(0.168 * mm)), w))         # in the wide cap only
+        self.assertFalse(b._joins(o, _V(-int(0.1 * mm), 0), w))          # past the end, in the cap
+        self.assertTrue(b._joins(o, _V(-int(0.055 * mm), 0), w))         # within half the narrower width
+
+    def test_router_end_short_of_a_stub_end(self):
+        b = _import("board")
+        mm = 1_000_000
+        # a 0.15 mm stub ending at x = 0; the router's 0.15 mm track ends 0.055 mm past it
+        stub = types.SimpleNamespace(GetStart=lambda: _V(345_000, 0), GetEnd=lambda: _V(0, 0),
+                                     GetWidth=lambda: int(0.15 * mm))
+        self.assertTrue(b._joins(stub, _V(-55_000, 0), int(0.15 * mm)))
+
+
+class TestBgaClearance(unittest.TestCase):
+    def test_boxes_meet(self):
+        rp = _import("repair")
+        self.assertTrue(rp._meets((0, 0, 2, 2), (1, 1, 3, 3)))
+        self.assertTrue(rp._meets((0, 0, 2, 2), (2, 0, 3, 1)))            # touching edges
+        self.assertFalse(rp._meets((0, 0, 2, 2), (2.1, 0, 3, 1)))
+
+    def test_cell_limit_inside_the_courtyard(self):
+        rp = _import("repair")
+        inner = ((0.0, 0.0, 10.0, 10.0), 0.2)
+        self.assertEqual(rp.Grid._limit(0.25, inner, 5.0, 5.0), 0.2)     # under the BGA
+        self.assertEqual(rp.Grid._limit(0.25, inner, 11.0, 5.0), 0.25)   # outside it
+        self.assertEqual(rp.Grid._limit(0.25, None, 5.0, 5.0), 0.25)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 
 For every signal net (not the plane nets, which the pours connect) the copper is split into
 islands of touching pads, tracks and vias. While a net has more than one island, the two closest
-are joined by an A* search on a 0.1 mm grid over the outer layers, with vias between them, that
+are joined by an A* search on a 0.1 mm grid over the signal layers, with vias between them, that
 keeps the fab clearance to every other net's copper, the keepouts and the board edge. Routes are
 octilinear (0/45/90 degrees) with a cost on bends and vias, the way a person would draw them.
 """
@@ -36,6 +36,24 @@ def _seg_point_dist(ax, ay, bx, by, px, py) -> float:
 
 def _box_point_dist(b, px, py) -> float:
     return math.hypot(max(b[0] - px, 0.0, px - b[2]), max(b[1] - py, 0.0, py - b[3]))
+
+
+def bga_boxes(board) -> list[tuple]:
+    """Courtyard boxes of the BGAs: inside one, the "BGA fan-out" rule's smaller clearance holds
+    between items that both touch it (as the board's rules file says)."""
+    out = []
+    for fp in board.GetFootprints():
+        if "BGA" not in str(fp.GetFPID().GetLibItemName()).upper():
+            continue
+        cy = fp.GetCourtyard(pcbnew.F_CrtYd)
+        if cy.OutlineCount():
+            bb = cy.BBox()
+            out.append((mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom())))
+    return out
+
+
+def _meets(a, b) -> bool:
+    return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
 
 
 def islands(board, net: str) -> list[list[tuple]]:
@@ -116,6 +134,14 @@ class Grid:
         self.via_blocked = bytearray(n)
         R = self.clr + tw / 2
         Rv = self.clr + self.vd / 2
+        # under a BGA (both items touching its courtyard) the rules file's local clearance holds
+        bclr = rules.get("bga_clearance")
+        self.bga = bga_boxes(board) if bclr is not None and bclr < rules["clearance"] else []
+        dR = (rules["clearance"] - bclr) if self.bga else 0.0
+
+        def inner(b, d):          # (the BGA box an obstacle touches, the distance kept inside it)
+            k = next((k for k in self.bga if _meets(k, b)), None)
+            return (k, d - dR) if k else None
         for fp in board.GetFootprints():
             for p in fp.Pads():
                 if p.GetNetname() == net:
@@ -124,24 +150,27 @@ class Grid:
                 b = (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
                 pth = p.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH)
                 # a drilled hole keeps the (larger) hole clearance on every layer
-                Rh = max(R, HOLE_CLEARANCE + 0.02 + slack + tw / 2) if pth else R
+                hc = max(HOLE_CLEARANCE, float(plan["rules"].get("pth_hole_clearance") or 0.0))
+                Rh = max(R, hc + 0.02 + slack + tw / 2) if pth else R
                 for L in layers:
                     if pth or p.IsOnLayer(L):
-                        self._box(self.blocked[L], b, Rh)
+                        self._box(self.blocked[L], b, Rh, inner=None if pth else inner(b, R))
                 self._box(self.via_blocked, b, Rv + (0.1 if pth else 0.0))
         for t in board.GetTracks():
             if t.GetNetname() == net:
                 continue
             if isinstance(t, pcbnew.PCB_VIA):
-                x, y, r = mm(t.GetPosition().x), mm(t.GetPosition().y), mm(t.GetWidth()) / 2
+                x, y, r = mm(t.GetPosition().x), mm(t.GetPosition().y), mm(t.GetWidth(pcbnew.F_Cu)) / 2
+                b = (x - r, y - r, x + r, y + r)
                 for L in layers:
-                    self._box(self.blocked[L], (x, y, x, y), r + R)
+                    self._box(self.blocked[L], (x, y, x, y), r + R, inner=inner(b, r + R))
                 self._box(self.via_blocked, (x, y, x, y), r + Rv)
             else:
                 a = (mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y))
                 hw = mm(t.GetWidth()) / 2
+                b = (min(a[0], a[2]) - hw, min(a[1], a[3]) - hw, max(a[0], a[2]) + hw, max(a[1], a[3]) + hw)
                 if t.GetLayer() in self.blocked:
-                    self._seg(self.blocked[t.GetLayer()], a, hw + R)
+                    self._seg(self.blocked[t.GetLayer()], a, hw + R, inner=inner(b, hw + R))
                 self._seg(self.via_blocked, a, hw + Rv)
         zones = list(board.Zones()) + [z for fp in board.GetFootprints() for z in fp.Zones()]
         for z in zones:
@@ -169,7 +198,16 @@ class Grid:
     def _range(self, lo, hi, d, origin, n):
         return max(0, int((lo - d - origin) / GRID)), min(n - 1, int((hi + d - origin) / GRID) + 1)
 
-    def _box(self, arr, b, d, zone=None):
+    @staticmethod
+    def _limit(d, inner, x, y):
+        """The distance kept at cell (x, y): the smaller BGA one inside the BGA's courtyard."""
+        if inner is not None:
+            k = inner[0]
+            if k[0] <= x <= k[2] and k[1] <= y <= k[3]:
+                return inner[1]
+        return d
+
+    def _box(self, arr, b, d, zone=None, inner=None):
         i0, i1 = self._range(b[0], b[2], d, self.x0, self.nx)
         j0, j1 = self._range(b[1], b[3], d, self.y0, self.ny)
         for j in range(j0, j1 + 1):
@@ -180,16 +218,17 @@ class Grid:
                     pt = pcbnew.VECTOR2I(MM(x), MM(y))
                     if zone.Outline().Contains(pt) or zone.Outline().SquaredDistance(pt) < MM(d) ** 2:
                         arr[j * self.nx + i] = 1
-                elif _box_point_dist(b, x, y) < d:
+                elif _box_point_dist(b, x, y) < self._limit(d, inner, x, y):
                     arr[j * self.nx + i] = 1
 
-    def _seg(self, arr, a, d):
+    def _seg(self, arr, a, d, inner=None):
         i0, i1 = self._range(min(a[0], a[2]), max(a[0], a[2]), d, self.x0, self.nx)
         j0, j1 = self._range(min(a[1], a[3]), max(a[1], a[3]), d, self.y0, self.ny)
         for j in range(j0, j1 + 1):
             y = self.y0 + j * GRID
             for i in range(i0, i1 + 1):
-                if _seg_point_dist(a[0], a[1], a[2], a[3], self.x0 + i * GRID, y) < d:
+                x = self.x0 + i * GRID
+                if _seg_point_dist(a[0], a[1], a[2], a[3], x, y) < self._limit(d, inner, x, y):
                     arr[j * self.nx + i] = 1
 
     def cell(self, x, y):
@@ -320,7 +359,7 @@ def _connect(board, plan, net, nets, keep, layers, added) -> tuple[bool, list[di
                 if path is None:
                     continue
                 drawn = _draw(board, grid, path, nets[net], tw, keep)
-                if slack or _clear(board, drawn, net, plan["rules"]["clearance"]):
+                if slack or _clear(board, drawn, net, plan["rules"]["clearance"], plan["rules"].get("bga_clearance")):
                     break
                 for it in drawn:
                     board.Remove(it)
@@ -331,7 +370,11 @@ def _connect(board, plan, net, nets, keep, layers, added) -> tuple[bool, list[di
             return False, report, first_gap
         added += drawn
         report.append({"net": net, "ok": True, "from": _rel(pa), "to": _rel(pb), "cells": len(path)})
-    return len(islands(board, net)) < 2, report, None
+    isl = islands(board, net)
+    if len(isl) < 2:
+        return True, report, None
+    g = _gaps(isl)[0]                   # still split after every round: say where, for the rip-up
+    return False, report, (g[3], g[4])
 
 
 def _seg_seg(ax, ay, bx, by, cx, cy, dx, dy) -> float:
@@ -351,36 +394,46 @@ def _box_seg(b, ax, ay, bx, by) -> float:
     return min(_seg_seg(ax, ay, bx, by, *e) for e in edges)
 
 
-def _clear(board, made, net, clearance) -> bool:
+def _clear(board, made, net, clearance, bga_clearance=None) -> bool:
     """Exact check of new copper against every other net (pads by their bounding box, which is
-    never smaller than the pad): the grid's coarse cells are not trusted when its margin is thin."""
+    never smaller than the pad): the grid's coarse cells are not trusted when its margin is thin.
+    Two items that both touch a BGA's courtyard keep the BGA clearance (the rules file's)."""
     pads = [p for fp in board.GetFootprints() for p in fp.Pads() if p.GetNetname() != net]
     others = [t for t in board.GetTracks() if t.GetNetname() != net]
+    bgas = bga_boxes(board) if bga_clearance is not None and bga_clearance < clearance else []
+
+    def clr(mine, theirs) -> float:
+        return bga_clearance if any(_meets(k, mine) and _meets(k, theirs) for k in bgas) else clearance
     for it in made:
         if isinstance(it, pcbnew.PCB_VIA):
-            x, y, r = mm(it.GetPosition().x), mm(it.GetPosition().y), mm(it.GetWidth()) / 2
+            x, y, r = mm(it.GetPosition().x), mm(it.GetPosition().y), mm(it.GetWidth(pcbnew.F_Cu)) / 2
             segs = [(x, y, x, y, r, None)]
         else:
             segs = [(mm(it.GetStart().x), mm(it.GetStart().y), mm(it.GetEnd().x), mm(it.GetEnd().y),
                      mm(it.GetWidth()) / 2, it.GetLayer())]
         for ax, ay, bx, by, hw, layer in segs:
+            mine = (min(ax, bx) - hw, min(ay, by) - hw, max(ax, bx) + hw, max(ay, by) + hw)
             for p in pads:
                 if layer is not None and not (p.IsOnLayer(layer) or p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH):
                     continue
                 bb = p.GetBoundingBox()
                 box = (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
-                if _box_seg(box, ax, ay, bx, by) < hw + clearance - 0.001:
+                c = clearance if p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH else clr(mine, box)
+                if _box_seg(box, ax, ay, bx, by) < hw + c - 0.001:
                     return False
             for t in others:
                 if isinstance(t, pcbnew.PCB_VIA):
-                    tx, ty = mm(t.GetPosition().x), mm(t.GetPosition().y)
-                    if _seg_point_dist(ax, ay, bx, by, tx, ty) < hw + mm(t.GetWidth()) / 2 + clearance - 0.001:
+                    tx, ty, tr = mm(t.GetPosition().x), mm(t.GetPosition().y), mm(t.GetWidth(pcbnew.F_Cu)) / 2
+                    c = clr(mine, (tx - tr, ty - tr, tx + tr, ty + tr))
+                    if _seg_point_dist(ax, ay, bx, by, tx, ty) < hw + tr + c - 0.001:
                         return False
                     continue
                 if layer is not None and t.GetLayer() != layer:
                     continue
-                d = _seg_seg(ax, ay, bx, by, mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y))
-                if d < hw + mm(t.GetWidth()) / 2 + clearance - 0.001:
+                cx, cy, dx, dy = mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y)
+                th = mm(t.GetWidth()) / 2
+                c = clr(mine, (min(cx, dx) - th, min(cy, dy) - th, max(cx, dx) + th, max(cy, dy) + th))
+                if _seg_seg(ax, ay, bx, by, cx, cy, dx, dy) < hw + th + c - 0.001:
                     return False
     return True
 
@@ -406,7 +459,8 @@ def repair(board, plan: dict, nets: dict, keep: list) -> list[dict]:
     if any of them cannot be finished, everything is put back as it was."""
     skip = set(plan.get("planes", {}).values()) | {plan.get("gnd_net", "GND")}
     pair_nets = {n for dp in plan.get("diff_pairs", []) for n in (dp["p"], dp["n"])}
-    layers = [pcbnew.F_Cu, pcbnew.B_Cu]
+    # the outer layers and the inner signal layers (an inner layer it uses is not poured later)
+    layers = [pcbnew.F_Cu] + [board.GetLayerID(n) for n in plan.get("inner_signal_layers", [])] + [pcbnew.B_Cu]
     report = []
     for net in sorted({t.GetNetname() for t in board.GetTracks()} | {p.GetNetname() for fp in board.GetFootprints()
                                                                     for p in fp.Pads()}):

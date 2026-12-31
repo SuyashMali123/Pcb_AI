@@ -146,6 +146,9 @@ def checks(d, rep, erc_errors: int, erc_warnings: int, netlist_ok: bool) -> list
                        if asm.off_centre else "")
                     + (f"; {len(asm.no_stock)} without an LCSC number (choose them in the assembler's BOM tool "
                        "or add `lcsc:` to the parts)" if asm.no_stock else "; every part has an LCSC number")))
+    for note in rep.routing.get("fab_notes", []):
+        out.append(("Fab: vias in BGA pads", PASS if "JLCPCB" in note else WARN,
+                    note + ("" if "JLCPCB" in note else "; confirm your board house offers it")))
     mech = getattr(rep, "mechanical", None)
     if mech is not None:
         top, bot = mech.tallest("top"), mech.tallest("bottom")

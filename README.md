@@ -237,8 +237,9 @@ assembler and the enclosure need:
   from the generator's CadQuery script; otherwise a box over the fabrication outline, as high as
   the part's `height_mm` (or `mechanical: {heights: {J2: 13.5}}`), or 1.0 mm for a QFN/DFN/SON/LGA
   (their upper bound), reported as a placeholder. Parts whose height was read off the maker's
-  drawing (the HR911105A MagJack: 13.30 mm, HanRun datasheet rev A/6) get an envelope box of that
-  height without a warning. A connector with no height known stays without a model, with a
+  drawing (the HR911105A MagJack: 13.30 mm, HanRun datasheet rev A/6; ST's UFBGA 176+25 /
+  UFBGA-201: 0.60 mm max, DS10916 Rev 5 Table 121) get an envelope box of that height without a
+  warning. A connector with no height known stays without a model, with a
   warning asking for one. The models go to `pcbai_lib/` beside the board and the
   footprints point there through `${KIPRJMOD}`. With `mechanical: {enclosure: case.step,
   board_at_mm: [x, y, z], board_rotate_deg: 0, clearance_mm: 0.5}` (where the board's lower-left
@@ -357,8 +358,9 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   the IC and a connector of the same block share two pairs or more, that lane runs all the way to
   the connector's pair pins. Length matching uses the smallest bumps that make up the whole skew
   on a segment, and bigger ones only where small ones cannot;
-- **hole clearance**: the repair router keeps every track 0.25 mm from plated and unplated holes
-  (the fab rule), not just from their copper;
+- **hole clearance**: JLCPCB's printed minimums: 0.2 mm from a via hole to copper (the board
+  setting) and 0.28 mm from a plated through-hole pin (a custom rule); the repair router keeps the
+  through-hole value (at least 0.25 mm) from every drilled pad, not just from its copper;
 - **BGA fan-out**: a grid of round SMD balls named A1.. at 1.0 mm pitch or less is a BGA. Every
   ball on a net gets a dog-bone: a short diagonal track to a via in the middle of its four-ball
   square, pointing away from the package centre. Power and ground balls reach the planes through
@@ -366,16 +368,35 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   signals escape on top. Under the package a local rule allows 0.1 mm clearance (a 0.45 mm via
   between 0.8 mm-pitch balls is 0.14 mm from them; JLCPCB's minimum is 0.09 mm), everywhere else
   the board-wide rule holds. Decoupling capacitors of a BGA are measured to the package edge
-  (their current reaches the ball through its via and the plane). Tested with an STM32G474 in
-  TFBGA-100 (0.8 mm) on 4 layers; 0.5/0.65 mm pitch BGAs need via-in-pad (HDI) and are not
-  handled;
+  (their current reaches the ball through its via and the plane). Below 0.8 mm pitch a dog-bone
+  via does not fit between the balls: each ball then gets a via in its own pad (0.25 mm via,
+  0.15 mm hole), ordered epoxy filled and copper capped. JLCPCB does this by default on 6+ layer
+  boards, so it is on there; elsewhere set `fab_options: {via_in_pad: true}` (or `{via_mm: 0.3,
+  drill_mm: 0.15}`) once your board house confirms it, and a rule keeps the small via size under
+  BGAs. The review lists the via-in-pad count as an ordering note. A differential pair with a ball
+  on the outer row or one row in leaves the package on top: necked to 0.15 mm between the outer
+  balls (diagonally into the channel for the inner ball), towards the nearest package edge, then
+  coupled at its impedance width; if that fails, the balls get their dog-bones and the autorouter
+  takes the pair. Tested: STM32G474 TFBGA-100 (0.8 mm, 4 layers, USB pair coupled into the
+  ball grid), STM32L476 UFBGA-132 (0.5 mm) and STM32F746 UFBGA-201 (0.65 mm) on 6 layers;
 - **length-matched groups**: after routing, the nets of a group (RMII's TXD0/TXD1/TX_EN and
   RXD0/RXD1/CRS_DV by default, any bus you name with `length_groups: [{name: QSPI, nets: [QSPI_CLK,
-  QSPI_IO0, ...], tolerance_mm: 2}]`) are measured, and each net more than the tolerance shorter
+  QSPI_IO0, ...], tolerance_mm: 2}]`) are measured. A net far longer than its group's median (an
+  autorouter detour, which bumps cannot fix) is routed again on the shortest free path, in every
+  group before any is tuned (a net such as an SDRAM clock can be in two groups), and kept only if
+  it is whole and shorter. Then each net more than the tolerance shorter
   than the longest gets serpentine bumps on its longest straight segments, only where they keep the
   clearance (more next to a differential pair), the board edge and keepouts, with 3x the track
   width between turns. A group still out of tolerance is a warning with every net's length
   (example: LAN8720A board, RMII TX spread 5.2 -> 2.7 mm, 3 bumps, DRC clean);
+- **SDRAM on the FMC**: an SDR SDRAM (`role: SDRAM`; IS42S16400J, W9812G6KH, MT48LC16M16A2 and
+  others with the standard pin names) on an STM32 with an FMC SDRAM controller (F429/F469, F7,
+  H7): every DQ/A/BA/DQM/CLK/CKE/CS/RAS/CAS/WE pin to its FMC function on bank 1 (or bank 2 if
+  bank 1's pins are taken), 100n at each VDD/VDDQ pin plus 10u, and two length groups, data and
+  address/command, each matched to SDRAM_CLK within 10 mm (~70 ps, under 1 % of a 100 MHz clock).
+  Tested: STM32F746 UFBGA-201 + IS42S16400J TSOP-54 on 6 layers, DRC clean and fully connected;
+  the groups still spread about 33 mm (TSOP pins on the far side, a crowded BGA edge) and the
+  review says so with every net's length. Parts with a USB OTG FS block (L4, F4, F7, H7) use its DP/DM pins for USB device;
 - **MCU pins kept for fixed functions**: a peripheral that can sit on several pins (a UART's
   driver enable, FDCAN, SPI) keeps off the only pins of USB, SWD and the oscillators, and the
   peripheral instance that needs none of them is preferred, so USB still fits after CAN and
@@ -407,8 +428,10 @@ The schematic is made and checked first (as above); then, in KiCad's own Python 
   (not symmetric) whenever a fine-pitch part (QFN, QFP, 0.5 mm pitch) is on the board, for the
   pick-and-place camera; `board.test_points: false` / `board.fiducials: false` turn them off;
 - **repair router**: connections the autorouter leaves open are finished by an A* router on the
-  outer layers (0.1 mm grid, 0/45/90 degrees, vias between layers, fab clearance to all other
-  copper, keepouts and the edge), and reported. A connection that is boxed in gets rip-up and
+  signal layers (outer and inner signal layers; 0.1 mm grid, 0/45/90 degrees, vias between layers, fab clearance to all other
+  copper, keepouts and the edge; under a BGA the rules file's local BGA clearance, as for the
+  fan-out), and reported. Fan-out stubs of nets already whole are cleared away first, so dead
+  stubs do not wall in an open pin. A connection that is boxed in gets rip-up and
   reroute: the other nets' segments in its way come out, it is routed, they are routed again,
   and if any of them cannot be, everything goes back as it was. The grid keeps half a cell of
   extra clearance; only where that leaves no way through is a tighter route tried, and then
@@ -463,10 +486,11 @@ in still air; the EMC figure covers the switching loops' differential mode only,
 clocks or common mode), coupled routing where a pair's pins are too crowded on every layer (it
 then goes to the autorouter with a warning), length matching on segments too short for a bump
 (a pair that is two short hops between neighbouring parts keeps its skew, with a warning),
-Ethernet chips other than the W5500, ENC28J60 and LAN8720A, fine-pitch BGAs (0.65 mm and below: via-in-pad),
-DDR memory (length groups are matched, but fly-by topology, on-die termination and the address/command
-timing a DDR layout needs are not), a differential pair into an inner BGA ball (it goes to the autorouter
-with a warning),
+Ethernet chips other than the W5500, ENC28J60 and LAN8720A, BGAs below 0.5 mm pitch or with
+signals more than one row in on the top layer (microvias, HDI), DDR2/3/4 memory (it needs an
+application processor recipe: fly-by address/command topology, VTT termination, on-die termination
+and write levelling; SDR SDRAM on an STM32 FMC is covered), a differential pair from a ball two or
+more rows in (it goes to the autorouter with a warning),
 blind/buried vias, the assembler's reel rotations (only the corrections you give), or any placement judgement the
 spec does not state. Treat the board as a starting point to review in KiCad, not a release.
 
